@@ -62,3 +62,60 @@ func TestSyncUnsupportedOverAWriterWithoutSync(t *testing.T) {
 		v.Close()
 	})
 }
+
+// failingSyncWriter is a store whose Sync starts failing on demand.
+type failingSyncWriter struct {
+	plainWriter
+	fail bool
+}
+
+func (s *failingSyncWriter) Sync() error {
+	if s.fail {
+		return errors.New("injected fsync failure")
+	}
+	return nil
+}
+
+// A failing Sync is never turned into success by the wrapper around it: Sync
+// answers the latched failure, and SetDurability keeps the level when settling
+// fails.
+func TestSyncPropagatesAFailingStore(t *testing.T) {
+	img, err := Mkfs(8<<20, FormatConfig{Label: "SF"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := func(t *testing.T) (*Volume, *failingSyncWriter) {
+		w := &failingSyncWriter{plainWriter: plainWriter{b: append([]byte(nil), img...)}}
+		v, err := OpenWritable(img, w)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v, w
+	}
+	t.Run("Sync after a failed write", func(t *testing.T) {
+		v, w := open(t)
+		w.fail = true
+		if err := v.WriteFile("/a", []byte("x"), 0o644); err == nil {
+			t.Fatal("WriteFile over a failing Sync succeeded")
+		}
+		if err := v.Sync(); err == nil || errors.Is(err, ErrSyncUnsupported) {
+			t.Fatalf("Sync = %v, want the latched failure", err)
+		}
+	})
+	t.Run("SetDurability settling fails", func(t *testing.T) {
+		v, w := open(t)
+		if err := v.SetDurability(DurabilityLazy); err != nil {
+			t.Fatal(err)
+		}
+		if err := v.WriteFile("/a", []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		w.fail = true
+		if err := v.SetDurability(DurabilityStrict); err == nil {
+			t.Fatal("SetDurability settled over a failing Sync")
+		}
+		if v.Durability() != DurabilityLazy {
+			t.Fatalf("level = %v, want unchanged", v.Durability())
+		}
+	})
+}
