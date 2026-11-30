@@ -34,7 +34,7 @@ jobs:
       # CRASH or a FAIL. Exit 2: the run could not be made. No tolerance, no
       # continue-on-error: the step's status is fuzzrun's, so a crasher is red.
       - name: fuzz every target (found by parsing, not listed)
-        run: go run github.com/go-fleettools/fuzzrun@v0.9.0 run --time 3m --jobs 2 --parallel 2 --logs fuzz-logs
+        run: env "$(go -C "${{ github.workspace }}/tools/fuzzrun" tool -n github.com/go-fleettools/fuzzrun)" run --time 3m --jobs 2 --parallel 2 --logs fuzz-logs
       - name: upload any fuzz-discovered corpus
         if: always()
         uses: actions/upload-artifact@v7
