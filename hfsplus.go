@@ -440,7 +440,35 @@ func (v *Volume) Bytes() []byte {
 // written its changes (data, then B-trees and bitmap, then the alternate and the
 // primary volume header, with an fsync after each stage), so this is a final
 // fsync; it is a no-op for read-only or purely in-memory volumes.
+//
+// Over a writable backing store that has no Sync of its own (an OpenWritable wa
+// that is a bare io.WriterAt), nothing can be made durable and Sync returns
+// ErrSyncUnsupported instead of nil (it used to say nil, which a fsync-failure
+// latch above could not tell from a real flush). A volume with no backing
+// store (wa nil, the caller reads Bytes) or opened read-only still returns nil.
+// Close, SetDurability and Batch settle through sync, which keeps that
+// supported no-Sync path working.
 func (v *Volume) Sync() error {
+	if err := v.sync(); err != nil {
+		return err
+	}
+	if v.wa != nil && v.wr && !v.closed {
+		if _, ok := v.wa.(interface{ Sync() error }); !ok {
+			return ErrSyncUnsupported
+		}
+	}
+	return nil
+}
+
+// ErrSyncUnsupported is what Sync returns when the volume's backing store is
+// writable but has no Sync of its own. It wraps errors.ErrUnsupported, the way
+// fsync(2) answers EINVAL for an object that cannot be synchronised. A caller
+// that only wants the data written, not durable, may treat
+// errors.Is(err, ErrSyncUnsupported) as success.
+var ErrSyncUnsupported = fmt.Errorf("hfsplus: the backing store has no Sync, so durability cannot be promised: %w", errors.ErrUnsupported)
+
+// sync is the settle-and-latch body of Sync, without the unsupported check.
+func (v *Volume) sync() error {
 	// No test of v.wr here: on a volume that was not opened for writing, failed,
 	// held, unsynced, jw, grp and wa are all unset (only enableWrites and the
 	// mutators set them), so settle reaches fsync with no writer and returns nil
@@ -520,7 +548,7 @@ func (v *Volume) Close() error {
 		// clean marks back. A failed volume, at any level (a strict commit that
 		// failed mid-write holds nothing, but is not consistent), gets Sync's
 		// latched ErrVolumeFailed.
-		serr = errors.Join(serr, v.Sync())
+		serr = errors.Join(serr, v.sync())
 	}
 	if v.wr {
 		v.closed = true

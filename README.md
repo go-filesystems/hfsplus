@@ -414,7 +414,7 @@ ordered path instead (in place, barrier, then the transaction).
 | `FormatAppleDmg(path, size, cfg)` | Optional darwin-only `hdiutil` alternative |
 | `(*Volume) WriteFile / MkDir / DeleteFile / DeleteDir / Rename` | Mutate the volume |
 | `(*Volume) SetLabel / Symlink / Truncate` | Optional `Labeller` / `Symlinker` / `Truncater` capabilities |
-| `(*Volume) Sync() error` | Final fsync; at `DurabilityMounted`/`DurabilityLazy` also makes everything durable and restores the clean marks |
+| `(*Volume) Sync() error` | Final fsync; at `DurabilityMounted`/`DurabilityLazy` also makes everything durable and restores the clean marks. Over a writable `io.WriterAt` with no `Sync` it returns `ErrSyncUnsupported` (wraps `errors.ErrUnsupported`) rather than nil: nothing was made durable. `Close`, `SetDurability` and `Batch` still settle through it without error |
 | `(*Volume) JournalWritesReason() error` | nil when commits go through the journal (default on a journaled volume, v0.18.0), `ErrReadOnly` on a read-only volume, else why the volume writes directly (wraps `ErrJournalWritesUnavailable`) |
 | `(*Volume) SetDurability(Durability) error` / `Durability()` | Choose `DurabilityStrict` (default), `DurabilityMounted` or `DurabilityLazy`; see "Durability levels" |
 | `(*Volume) Batch(fn func() error) error` | Run `fn` lazily, then one `Sync`; on a journaled volume one atomic journal transaction when `fn`'s mutations fit one group |

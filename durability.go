@@ -101,7 +101,7 @@ func (v *Volume) SetDurability(d Durability) error {
 	}
 	if v.held || v.unsynced || v.grp != nil {
 		// Leaving Lazy on a journaled volume flushes the group: one transaction.
-		if err := v.Sync(); err != nil {
+		if err := v.sync(); err != nil {
 			return err
 		}
 	}
@@ -138,7 +138,7 @@ func (v *Volume) Batch(fn func() error) error {
 		return err
 	}
 	ferr := fn()
-	serr := v.Sync()
+	serr := v.sync()
 	if prev != DurabilityLazy {
 		if err := v.SetDurability(prev); err != nil && serr == nil {
 			serr = err
