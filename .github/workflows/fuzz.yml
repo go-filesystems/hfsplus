@@ -29,7 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
-        with: { go-version: '1.27.4' }
+        with: { go-version: '1.27.5' }
       # Exit 0: every target passed or reached the deadline (DEADLINE). Exit 1: a
       # CRASH or a FAIL. Exit 2: the run could not be made. No tolerance, no
       # continue-on-error: the step's status is fuzzrun's, so a crasher is red.
