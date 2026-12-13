@@ -66,6 +66,19 @@ func TestLeafStepStopsOnRevisit(t *testing.T) {
 	if laps > 3 {
 		t.Errorf("a 2-node cycle was walked %d times, want at most 3", laps)
 	}
+	// An endless chain that never revisits (next = cur+1) is stopped by the step
+	// bound alone: exactly maxNodes() nodes are visited, no more, no fewer.
+	w = leafWalk{}
+	laps = 0
+	for cur := uint32(1); cur != 0; cur = leafStep(tr, cur+1, &w) {
+		laps++
+		if laps > tr.maxNodes()+5 {
+			break
+		}
+	}
+	if laps != tr.maxNodes() {
+		t.Errorf("an endless chain was walked %d times, want exactly maxNodes() = %d", laps, tr.maxNodes())
+	}
 	// A straight chain must still be walked in full.
 	straight := map[uint32]uint32{1: 2, 2: 3, 3: 4, 4: 0}
 	w = leafWalk{}
