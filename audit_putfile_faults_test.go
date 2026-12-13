@@ -6,6 +6,7 @@ package hfsplus
 import (
 	"bytes"
 	"errors"
+	"sync/atomic"
 	"testing"
 )
 
@@ -148,4 +149,75 @@ func TestPutFileRefusedOnFailedVolume(t *testing.T) {
 	if err := v.Symlink("/t", "/l"); !errors.Is(err, ErrVolumeFailed) {
 		t.Errorf("Symlink on a failed volume = %v, want ErrVolumeFailed", err)
 	}
+}
+
+// begin's own failure is returned by putFile: the first read of the reopen that
+// a dirty volume needs fails, and no transaction is used afterwards.
+func TestPutFileReturnsBeginFailure(t *testing.T) {
+	img, err := Mkfs(4<<20, FormatConfig{Label: "BEGIN"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rw := &faultRW{img: bytes.Clone(img)}
+	v, err := OpenWritableAt(rw, int64(len(img)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.cacheOn = false
+	v.werr = errors.New("an earlier write failed")
+	rw.failRead = rw.reads.Load() + 1
+	if err := v.putFile(2, "f", nil, []byte("x"), modeFileDefault); err == nil {
+		t.Fatal("putFile reported success although begin failed")
+	}
+}
+
+// A removal that fails inside createFile or replaceInPlace is returned: a
+// catalog record that is not there cannot be removed, and the replacement must
+// not be inserted over it.
+func TestRemovalFailureIsReturned(t *testing.T) {
+	img, err := Mkfs(4<<20, FormatConfig{Label: "RMFAIL"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"createFile", "replaceInPlace"} {
+		rw := &deadRW{faultRW: &faultRW{img: bytes.Clone(img)}}
+		v, err := OpenWritableAt(rw, int64(len(img)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		v.cacheOn = false
+		if err := v.WriteFile("/f", []byte("old"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rec, found, err := v.lookupChild(2, "f")
+		if err != nil || !found {
+			t.Fatalf("lookupChild: %v %v", found, err)
+		}
+		tx, err := v.begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		rw.dead.Store(true)
+		if name == "createFile" {
+			err = tx.createFile(2, "f", []byte("x"), modeFileDefault, rec.file)
+		} else {
+			err = tx.replaceInPlace(2, "f", rec.file, []byte("x"), modeFileDefault)
+		}
+		if err == nil {
+			t.Errorf("%s: the removal read nothing, and the call reported success", name)
+		}
+	}
+}
+
+// deadRW fails every read once dead is set.
+type deadRW struct {
+	*faultRW
+	dead atomic.Bool
+}
+
+func (d *deadRW) ReadAt(p []byte, off int64) (int, error) {
+	if d.dead.Load() {
+		return 0, errInjectedIO
+	}
+	return d.faultRW.ReadAt(p, off)
 }
