@@ -139,8 +139,7 @@ opening costs a few KiB whatever the image size, and the 64 GiB in-memory ceilin
   every crash prefix, both write orders; and macOS's own mount and `fsck_hfs` on sampled crash images,
   `TestDarwinJournalWriterBatchKernelReplay`). A Batch larger than one group is NOT atomic: it is a sequence
   of groups, each made of whole mutations, so a crash leaves a prefix of the mutations, never part of one
-  (`TestGroupBatchLargerThanOneGroupLeavesAPrefix`); an overwrite or a `Truncate`, which commit twice, are
-  never split by the bound (`TestGroupBatchNeverSplitsAMutation`). A single mutation too large for an empty
+  (`TestGroupBatchLargerThanOneGroupLeavesAPrefix`); an overwrite or a `Truncate` is one mutation (since the fix of #77 it allocates the new fork first and replaces the old file only once that succeeded, so a refused one with `ErrNoSpace` leaves the old file intact; a `Truncate` larger than the volume is refused before allocating), never split by the bound (`TestGroupBatchNeverSplitsAMutation`). A single mutation too large for an empty
   group is not atomic, as on Strict. If `fn` returns an error the mutations it made stay and
   are committed by the Batch's `Sync`, as before; the error is returned. `Close` settles. A failed volume is left
   dirty. Checked by `TestDurabilityCrashModel` (both crash models plus every write of every fsync group

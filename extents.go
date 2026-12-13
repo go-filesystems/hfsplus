@@ -119,7 +119,7 @@ func (t *btree) overflowExtents(fileID uint32, forkType uint8, startBlock uint32
 		return nil, err
 	}
 	var out []extentDescriptor
-	steps := 0
+	var steps leafWalk
 	for leaf != 0 {
 		nd, err := t.readNode(leaf)
 		if err != nil {
@@ -158,9 +158,9 @@ func (t *btree) overflowExtents(fileID uint32, forkType uint8, startBlock uint32
 				out = append(out, ed)
 			}
 		}
-		leaf = leafStep(t, nd.desc.FLink, &steps)
+		leaf = leafStep(t, leaf, nd.desc.FLink, &steps)
 	}
-	return out, nil
+	return out, steps.err
 }
 
 // resolveForkExtents assembles the full ordered extent list for a fork: the up

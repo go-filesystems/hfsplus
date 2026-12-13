@@ -55,10 +55,7 @@ func (v *Volume) begin() (*txn, error) {
 			return nil, err
 		}
 	}
-	if !v.reconciled {
-		v.reconciled = true
-		v.reconcileFreeBlocks()
-	}
+	v.freeBlocks()
 	alc, err := v.newAllocator()
 	if err != nil {
 		return nil, err
@@ -251,43 +248,74 @@ func (v *Volume) WriteFile(p string, data []byte, perm os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	// An overwrite is two commits (delete, create): a group flush never falls between.
 	defer v.beginScope()()
-	t, err := v.begin()
-	if err != nil {
-		return err
-	}
-	// If it already exists as a file, delete it first (overwrite semantics).
+	var old *catalogFile
 	if rec, found, err := v.lookupChild(parent, name); err != nil {
 		return err
 	} else if found {
 		if rec.file == nil {
 			return fmt.Errorf("%w: %q is a directory", ErrExists, name)
 		}
-		if err := t.removeFile(parent, name, rec.file); err != nil {
-			return err
-		}
-		// Re-begin so the catalog/bitmap reflect the delete before inserting.
-		if err := t.commit(); err != nil {
-			return err
-		}
-		if t, err = v.begin(); err != nil {
-			return err
-		}
+		old = rec.file
 	}
 	mode := uint16(sIFREG) | uint16(perm.Perm())
-	if err := t.createFile(parent, name, data, mode); err != nil {
+	return v.putFile(parent, name, old, data, mode)
+}
+
+// putFile stores data as the regular file name under parent in ONE transaction.
+// An existing file (old) is replaced only once the new one is in place: the new
+// fork is allocated beside the old, and the old is removed in the same commit.
+// A refusal leaves the old file readable (issue #77).
+//
+// A volume that cannot hold both copies at once refuses with ErrNoSpace: there
+// is deliberately no fallback that frees the old fork first. Data forks are
+// written straight to their blocks, so a later failure in such a fallback would
+// restore the old catalog entry over blocks already holding the new bytes -- a
+// silently corrupted file instead of a refusal (review of PR #85).
+func (v *Volume) putFile(parent uint32, name string, old *catalogFile, data []byte, mode uint16) error {
+	t, err := v.begin()
+	if err != nil {
+		return err
+	}
+	if err := t.createFile(parent, name, data, mode, old); err != nil {
+		v.abort()
 		return err
 	}
 	v.bumpWriteCount()
 	return t.commit()
 }
 
+// freeBlocks returns the volume's free-block count as the allocation bitmap
+// states it, reconciling the header's value first: a crafted header can claim
+// more free space than the bitmap has.
+func (v *Volume) freeBlocks() uint32 {
+	if !v.reconciled {
+		v.reconciled = true
+		v.reconcileFreeBlocks()
+	}
+	return v.vh.FreeBlocks
+}
+
+// abort drops every uncommitted edit and re-reads the volume as it is on disk,
+// so a refused mutation leaves nothing half-applied for the next reader.
+func (v *Volume) abort() {
+	v.discard()
+	v.reconciled = false
+	if err := v.reopen(); err != nil {
+		v.failed = err
+	}
+}
+
 // createFile allocates blocks, writes the data fork, and inserts the catalog
 // file + thread records. The data fork may be fragmented: up to eight runs are
 // stored in the inline extent descriptors and any further runs are recorded in
 // the extents-overflow B-tree.
-func (t *txn) createFile(parent uint32, name string, data []byte, mode uint16) error {
+//
+// When old is non-nil the file it describes is replaced: the new data fork is
+// allocated and written to blocks the old one does not own, and only then is the
+// old file removed, in the same transaction, so a refusal (no space) at any step
+// leaves the old file untouched (issue #77).
+func (t *txn) createFile(parent uint32, name string, data []byte, mode uint16, old *catalogFile) error {
 	v := t.v
 	bs := int64(v.vh.BlockSize)
 	nblocks := uint32((int64(len(data)) + bs - 1) / bs)
@@ -317,6 +345,11 @@ func (t *txn) createFile(parent uint32, name string, data []byte, mode uint16) e
 			if err := t.ew.insertExtentRecords(cnid, forkTypeData, startBlock, runs[numInlineExtents:]); err != nil {
 				return err
 			}
+		}
+	}
+	if old != nil {
+		if err := t.removeFile(parent, name, old); err != nil {
+			return err
 		}
 	}
 	fileRec := encodeFileRecord(cnid, timeNow(), mode, df)
@@ -607,7 +640,7 @@ func (v *Volume) recordBody(parent uint32, name string) ([]byte, bool, error) {
 	if err != nil {
 		return nil, false, err
 	}
-	steps := 0
+	var steps leafWalk
 	for leaf != 0 {
 		nd, err := v.catalogTree.readNode(leaf)
 		if err != nil {
@@ -629,9 +662,9 @@ func (v *Volume) recordBody(parent uint32, name string) ([]byte, bool, error) {
 				return nil, false, nil
 			}
 		}
-		leaf = leafStep(v.catalogTree, nd.desc.FLink, &steps)
+		leaf = leafStep(v.catalogTree, leaf, nd.desc.FLink, &steps)
 	}
-	return nil, false, nil
+	return nil, false, steps.err
 }
 
 // --- optional capabilities ---
@@ -656,7 +689,7 @@ func (v *Volume) Symlink(target, linkPath string) error {
 		return err
 	}
 	mode := uint16(sIFLNK) | 0o777
-	if err := t.createFile(parent, name, []byte(target), mode); err != nil {
+	if err := t.createFile(parent, name, []byte(target), mode, nil); err != nil {
 		return err
 	}
 	v.bumpWriteCount()
@@ -687,6 +720,15 @@ func (v *Volume) Truncate(p string, newSize int64) error {
 	if rec.file == nil {
 		return fmt.Errorf("%w: %q", ErrNotRegular, name)
 	}
+	// newSize is the caller's number: refuse what the volume cannot hold BEFORE
+	// allocating a buffer of that size (Truncate(p, 1<<40) was a memory bomb).
+	// The resized copy is written beside the old one (putFile), so it must fit
+	// in the free blocks alone.
+	bs := int64(v.vh.BlockSize)
+	need := newSize/bs + min(newSize%bs, 1)
+	if free := int64(v.freeBlocks()); need > free {
+		return fmt.Errorf("%w: %d bytes need %d blocks, %d free", ErrNoSpace, newSize, need, free)
+	}
 	// Read existing content, resize, rewrite via overwrite.
 	old, err := v.dataForkFor(rec.file)
 	if err != nil {
@@ -705,26 +747,8 @@ func (v *Volume) Truncate(p string, newSize int64) error {
 	if mode == 0 {
 		mode = modeFileDefault
 	}
-	// Delete then create: two commits, a group flush never falls between them.
 	defer v.beginScope()()
-	t, err := v.begin()
-	if err != nil {
-		return err
-	}
-	if err := t.removeFile(parent, name, rec.file); err != nil {
-		return err
-	}
-	if err := t.commit(); err != nil {
-		return err
-	}
-	if t, err = v.begin(); err != nil {
-		return err
-	}
-	if err := t.createFile(parent, name, content, mode); err != nil {
-		return err
-	}
-	v.bumpWriteCount()
-	return t.commit()
+	return v.putFile(parent, name, rec.file, content, mode)
 }
 
 // Label returns the volume label (the root folder's name in the catalog).
@@ -734,7 +758,7 @@ func (v *Volume) Label() string {
 	if err != nil {
 		return ""
 	}
-	steps := 0
+	var steps leafWalk
 	for leaf != 0 {
 		nd, err := v.catalogTree.readNode(leaf)
 		if err != nil {
@@ -752,7 +776,7 @@ func (v *Volume) Label() string {
 				return ""
 			}
 		}
-		leaf = leafStep(v.catalogTree, nd.desc.FLink, &steps)
+		leaf = leafStep(v.catalogTree, leaf, nd.desc.FLink, &steps)
 	}
 	return ""
 }

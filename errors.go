@@ -27,11 +27,12 @@
 //     sync. The optional Labeller (SetLabel), Symlinker (Symlink), and
 //     Truncater (Truncate) capabilities are implemented too.
 //
-// Every write path is validated against the native macOS tooling: fsck_hfs -n
-// reports the volume clean and macOS mounts the image read/write and reads the
-// exact files and bytes the Go side wrote, in both directions (Go-formatted →
-// macOS-read and macOS-created → Go-written → macOS-read). The cross-arch,
-// big-endian (s390x) round-trip runs in pure Go on every architecture.
+// Write paths are validated against the native macOS tooling by the
+// *_darwin_test.go suites (fsck_hfs -n reports the volume clean and macOS mounts
+// the image read/write and reads the exact files and bytes the Go side wrote, in
+// both directions). Those run on a macOS host, not in CI, which has no macOS
+// lane; the cross-arch, big-endian (s390x) round-trip runs in pure Go on every
+// architecture.
 //
 // Case-folding: case-insensitive name comparison implements Apple's
 // FastUnicodeCompare for the practical character set (ASCII, Latin-1, Latin
@@ -41,10 +42,14 @@
 //
 // Out of scope (deliberate non-goals, as with the btrfs/xfs siblings):
 //
-//   - Journaling, decmpfs compression, resource forks, and indirect-node
-//     hardlink following are not implemented; see the README Status section.
-//     A journaled volume with an empty journal is written directly; one with
-//     transactions in its journal is refused read/write with ErrJournaled.
+//   - decmpfs compression, resource forks, extended attributes and
+//     indirect-node hardlink following are not implemented; see the README
+//     Status section. Journaling IS implemented: a non-empty HFSJ journal is
+//     replayed (WithJournalReplay, and at a writable open) and a journaled
+//     volume is written through its journal (EnableJournalWrites). A writable
+//     open refuses with ErrJournaled a journal that cannot be verified, one
+//     whose transactions are not HFSJ's, and a non-empty journal behind a
+//     writer that cannot Sync (its replay could not be ordered).
 //
 // Fragmented data forks (more than eight extents), catalog and
 // extents-overflow B-tree growth, and node-underflow rebalancing/merging on
@@ -103,7 +108,10 @@ var (
 	ErrUnsupported = errors.New("hfsplus: unsupported feature")
 
 	// ErrNoSpace is returned by the write path when the volume has no free
-	// allocation blocks (or no contiguous run) to satisfy a request.
+	// allocation blocks (or no contiguous run) to satisfy a request. An
+	// overwrite or a Truncate writes the new data beside the old one, so it is
+	// also refused when the new size does not fit in the free blocks alone;
+	// the old file is then left intact.
 	ErrNoSpace = errors.New("hfsplus: no space left on volume")
 
 	// ErrExists is returned by mutators when the target path already exists.
