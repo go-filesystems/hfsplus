@@ -203,7 +203,7 @@ func (t *btree) lookup(key catalogKey) (catalogRecord, bool, error) {
 	if err != nil {
 		return catalogRecord{}, false, err
 	}
-	steps := 0
+	var steps leafWalk
 	for leaf != 0 {
 		nd, err := t.readNode(leaf)
 		if err != nil {
@@ -247,7 +247,7 @@ func (t *btree) listChildren(parentID uint32) ([]childEntry, error) {
 	}
 	var out []childEntry
 	seen := false
-	steps := 0
+	var steps leafWalk
 	for leaf != 0 {
 		nd, err := t.readNode(leaf)
 		if err != nil {

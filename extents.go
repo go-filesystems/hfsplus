@@ -119,7 +119,7 @@ func (t *btree) overflowExtents(fileID uint32, forkType uint8, startBlock uint32
 		return nil, err
 	}
 	var out []extentDescriptor
-	steps := 0
+	var steps leafWalk
 	for leaf != 0 {
 		nd, err := t.readNode(leaf)
 		if err != nil {

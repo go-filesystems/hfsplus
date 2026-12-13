@@ -217,10 +217,30 @@ func (t *btree) maxNodes() int {
 // disk, so a link pointing backwards turns the chain into a cycle. Before this
 // guard a 21-byte corruption of a single node made Label and the catalog
 // searches spin forever on an otherwise valid image -- a hang, not a slow path.
-func leafStep(t *btree, next uint32, steps *int) uint32 {
-	*steps++
-	if *steps >= t.maxNodes() {
+func leafStep(t *btree, next uint32, w *leafWalk) uint32 {
+	w.steps++
+	if w.steps >= t.maxNodes() {
 		return 0
 	}
+	if next == 0 {
+		return 0
+	}
+	// A revisit is a cycle: every further lap would re-append the same
+	// children, so the step bound alone still amplified memory by up to
+	// maxNodes laps (audit 2026-12-11 L3). The set holds at most maxNodes
+	// distinct numbers, itself bounded by the image size.
+	if w.seen == nil {
+		w.seen = make(map[uint32]struct{})
+	}
+	if _, dup := w.seen[next]; dup {
+		return 0
+	}
+	w.seen[next] = struct{}{}
 	return next
+}
+
+// leafWalk is the state of one walk along the leaf chain.
+type leafWalk struct {
+	steps int
+	seen  map[uint32]struct{}
 }
