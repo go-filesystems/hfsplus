@@ -129,3 +129,23 @@ func TestReplaceInPlaceChecksTheSpaceFirst(t *testing.T) {
 		t.Fatalf("replaceInPlace exactly at the limit: %v", err)
 	}
 }
+
+// A volume that failed earlier refuses every mutator at begin, before any
+// allocation: the refusal is returned, not dereferenced.
+func TestPutFileRefusedOnFailedVolume(t *testing.T) {
+	v := openMem(t, 4<<20, FormatConfig{Label: "FAIL"})
+	defer v.Close()
+	if err := v.WriteFile("/f", []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	v.failed = errors.New("earlier write failed")
+	if err := v.WriteFile("/f", []byte("new"), 0o644); !errors.Is(err, ErrVolumeFailed) {
+		t.Errorf("WriteFile on a failed volume = %v, want ErrVolumeFailed", err)
+	}
+	if err := v.Truncate("/f", 1); !errors.Is(err, ErrVolumeFailed) {
+		t.Errorf("Truncate on a failed volume = %v, want ErrVolumeFailed", err)
+	}
+	if err := v.Symlink("/t", "/l"); !errors.Is(err, ErrVolumeFailed) {
+		t.Errorf("Symlink on a failed volume = %v, want ErrVolumeFailed", err)
+	}
+}
