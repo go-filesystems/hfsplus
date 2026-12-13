@@ -166,7 +166,15 @@ func TestPutFileReturnsBeginFailure(t *testing.T) {
 	v.cacheOn = false
 	v.werr = errors.New("an earlier write failed")
 	rw.failRead = rw.reads.Load() + 1
-	if err := v.putFile(2, "f", nil, []byte("x"), modeFileDefault); err == nil {
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("putFile used the transaction of a failed begin: %v", r)
+			}
+		}()
+		err = v.putFile(2, "f", nil, []byte("x"), modeFileDefault)
+	}()
+	if err == nil {
 		t.Fatal("putFile reported success although begin failed")
 	}
 }
