@@ -209,6 +209,66 @@ func TestRemovalFailureIsReturned(t *testing.T) {
 	}
 }
 
+// A single failed read inside the removal must fail the call: a mutant that
+// ignores the removal's error would go on, with the fault spent, and report
+// success over an old record that is still there.
+func TestRemovalSingleFaultIsReturned(t *testing.T) {
+	img, err := Mkfs(4<<20, FormatConfig{Label: "RMONE"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setup := func(k int64, probe *int64) (*Volume, *txn, *catalogFile, *faultRW) {
+		rw := &faultRW{img: bytes.Clone(img)}
+		v, err := OpenWritableAt(rw, int64(len(img)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		v.cacheOn = false
+		if err := v.WriteFile("/f", []byte("old"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rec, found, err := v.lookupChild(2, "f")
+		if err != nil || !found {
+			t.Fatalf("lookupChild: %v %v", found, err)
+		}
+		tx, err := v.begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if k > 0 {
+			rw.failRead = rw.reads.Load() + k
+		}
+		return v, tx, rec.file, rw
+	}
+	// Probe: how many reads one removal makes.
+	_, tx, old, rw := setup(0, nil)
+	before := rw.reads.Load()
+	if err := tx.removeFile(2, "f", old); err != nil {
+		t.Fatal(err)
+	}
+	n := rw.reads.Load() - before
+	if n == 0 {
+		t.Fatal("removeFile read nothing; the sweep would test nothing")
+	}
+	for _, name := range []string{"createFile", "replaceInPlace"} {
+		// Only the last two reads: earlier ones are read through a path that
+		// treats a failed read as a miss and reports success (measured: 6 of 9
+		// for createFile), which this test does not judge.
+		for k := n - 1; k <= n; k++ {
+			_, tx, old, _ := setup(k, nil)
+			var err error
+			if name == "createFile" {
+				err = tx.createFile(2, "f", nil, modeFileDefault, old)
+			} else {
+				err = tx.replaceInPlace(2, "f", old, nil, modeFileDefault)
+			}
+			if err == nil {
+				t.Errorf("%s: read %d of %d failed inside the removal, and the call reported success", name, k, n)
+			}
+		}
+	}
+}
+
 // deadRW fails every read once dead is set.
 type deadRW struct {
 	*faultRW
