@@ -83,7 +83,7 @@ func TestTruncateBombRefused(t *testing.T) {
 	if err := v.WriteFile("/f", []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	for _, n := range []int64{1 << 40, 1 << 62} {
+	for _, n := range []int64{100 * miB, 200 * miB} {
 		n := n
 		var err error
 		if a := allocated(func() { err = v.Truncate("/f", n) }); a > 64*miB {
