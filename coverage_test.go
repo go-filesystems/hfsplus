@@ -132,15 +132,30 @@ func TestStatFolderAndRootList(t *testing.T) {
 	}
 }
 
-func TestReadFileUnsupportedCompressed(t *testing.T) {
-	v := buildCatalogTree(t, 512, keyCompareCaseFold)
-	// Mark bravo (file 18) as compressed by patching its flags through a
-	// crafted record; simplest is a direct unit on isCompressed.
-	if !isCompressed(kFileFlagCompressed) {
-		t.Error("isCompressed false for compressed flag")
+// isCompressed reads UF_COMPRESSED in the BSD owner flags, and nothing in the
+// catalog record's own flags (issue #86: 0x0020 there is kHFSHasLinkChainMask).
+func TestIsCompressedReadsTheOwnerFlags(t *testing.T) {
+	if !isCompressed(&catalogFile{ownerFlags: ufCompressed}) {
+		t.Error("isCompressed false for UF_COMPRESSED")
 	}
-	if isCompressed(0) {
-		t.Error("isCompressed true for zero flags")
+	if isCompressed(&catalogFile{flags: 0xFFFF, ownerFlags: ^uint8(ufCompressed)}) {
+		t.Error("isCompressed true without UF_COMPRESSED")
 	}
-	_ = v
+}
+
+func TestIsHardLinkReadsTheFinderTypeAndCreator(t *testing.T) {
+	for _, c := range []struct {
+		typ, creator uint32
+		want         bool
+	}{
+		{hardLinkFileType, hfsPlusCreator, true},
+		{dirLinkFileType, dirLinkCreator, true},
+		{hardLinkFileType, dirLinkCreator, false},
+		{dirLinkFileType, hfsPlusCreator, false},
+		{0, 0, false},
+	} {
+		if got := isHardLink(&catalogFile{fileType: c.typ, creator: c.creator}); got != c.want {
+			t.Errorf("isHardLink(%08x, %08x) = %v, want %v", c.typ, c.creator, got, c.want)
+		}
+	}
 }
