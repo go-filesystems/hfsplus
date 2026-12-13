@@ -46,9 +46,10 @@
 //     indirect-node hardlink following are not implemented; see the README
 //     Status section. Journaling IS implemented: a non-empty HFSJ journal is
 //     replayed (WithJournalReplay, and at a writable open) and a journaled
-//     volume is written through its journal (EnableJournalWrites). Only a
-//     journal that cannot be verified, or whose transactions are not HFSJ's, is
-//     refused read/write with ErrJournaled.
+//     volume is written through its journal (EnableJournalWrites). A writable
+//     open refuses with ErrJournaled a journal that cannot be verified, one
+//     whose transactions are not HFSJ's, and a non-empty journal behind a
+//     writer that cannot Sync (its replay could not be ordered).
 //
 // Fragmented data forks (more than eight extents), catalog and
 // extents-overflow B-tree growth, and node-underflow rebalancing/merging on
@@ -107,7 +108,10 @@ var (
 	ErrUnsupported = errors.New("hfsplus: unsupported feature")
 
 	// ErrNoSpace is returned by the write path when the volume has no free
-	// allocation blocks (or no contiguous run) to satisfy a request.
+	// allocation blocks (or no contiguous run) to satisfy a request. An
+	// overwrite or a Truncate writes the new data beside the old one, so it is
+	// also refused when the new size does not fit in the free blocks alone;
+	// the old file is then left intact.
 	ErrNoSpace = errors.New("hfsplus: no space left on volume")
 
 	// ErrExists is returned by mutators when the target path already exists.

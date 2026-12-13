@@ -177,8 +177,9 @@ type OpenOption func(*openConfig)
 type openConfig struct{ replayJournal bool }
 
 // WithJournalReplay makes Open replay a non-empty journal in memory (see
-// replay.go). The volume stays read-only and the backing store is not written;
-// OpenWritable and its variants still return ErrJournaled for such a volume.
+// replay.go). The volume stays read-only and the backing store is not written.
+// OpenWritable and its variants replay such a journal onto the store instead
+// (replay_write.go), and return ErrJournaled when they cannot do it safely.
 // The size passed to Open must be known (not -1). A journal the replayer
 // refuses makes Open fail with ErrJournalReplay.
 func WithJournalReplay() OpenOption { return func(c *openConfig) { c.replayJournal = true } }

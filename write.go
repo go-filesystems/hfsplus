@@ -5,7 +5,6 @@ package hfsplus
 
 import (
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -56,10 +55,7 @@ func (v *Volume) begin() (*txn, error) {
 			return nil, err
 		}
 	}
-	if !v.reconciled {
-		v.reconciled = true
-		v.reconcileFreeBlocks()
-	}
+	v.freeBlocks()
 	alc, err := v.newAllocator()
 	if err != nil {
 		return nil, err
@@ -269,23 +265,19 @@ func (v *Volume) WriteFile(p string, data []byte, perm os.FileMode) error {
 // putFile stores data as the regular file name under parent in ONE transaction.
 // An existing file (old) is replaced only once the new one is in place: the new
 // fork is allocated beside the old, and the old is removed in the same commit.
-// A refusal leaves the old file readable (issue #77). When the volume cannot
-// hold both at once but can hold the new one in the space the old one frees, the
-// replacement reuses that space -- after a check that it cannot run short.
+// A refusal leaves the old file readable (issue #77).
+//
+// A volume that cannot hold both copies at once refuses with ErrNoSpace: there
+// is deliberately no fallback that frees the old fork first. Data forks are
+// written straight to their blocks, so a later failure in such a fallback would
+// restore the old catalog entry over blocks already holding the new bytes -- a
+// silently corrupted file instead of a refusal (review of PR #85).
 func (v *Volume) putFile(parent uint32, name string, old *catalogFile, data []byte, mode uint16) error {
 	t, err := v.begin()
 	if err != nil {
 		return err
 	}
-	err = t.createFile(parent, name, data, mode, old)
-	if err != nil && old != nil && errors.Is(err, ErrNoSpace) {
-		v.abort()
-		if t, err = v.begin(); err != nil {
-			return err
-		}
-		err = t.replaceInPlace(parent, name, old, data, mode)
-	}
-	if err != nil {
+	if err := t.createFile(parent, name, data, mode, old); err != nil {
 		v.abort()
 		return err
 	}
@@ -293,20 +285,15 @@ func (v *Volume) putFile(parent uint32, name string, old *catalogFile, data []by
 	return t.commit()
 }
 
-// replaceInPlace removes old, then creates the new file in the blocks that
-// freed. The new fork is first checked to fit in the free blocks plus the old
-// fork's, so the allocation cannot fail once the old file is gone.
-func (t *txn) replaceInPlace(parent uint32, name string, old *catalogFile, data []byte, mode uint16) error {
-	bs := int64(t.v.vh.BlockSize)
-	need := (int64(len(data)) + bs - 1) / bs
-	have := int64(t.alc.free) + int64(old.dataFork.TotalBlocks)
-	if need > have {
-		return fmt.Errorf("%w: need %d blocks, short by %d", ErrNoSpace, need, need-have)
+// freeBlocks returns the volume's free-block count as the allocation bitmap
+// states it, reconciling the header's value first: a crafted header can claim
+// more free space than the bitmap has.
+func (v *Volume) freeBlocks() uint32 {
+	if !v.reconciled {
+		v.reconciled = true
+		v.reconcileFreeBlocks()
 	}
-	if err := t.removeFile(parent, name, old); err != nil {
-		return err
-	}
-	return t.createFile(parent, name, data, mode, nil)
+	return v.vh.FreeBlocks
 }
 
 // abort drops every uncommitted edit and re-reads the volume as it is on disk,
@@ -675,9 +662,9 @@ func (v *Volume) recordBody(parent uint32, name string) ([]byte, bool, error) {
 				return nil, false, nil
 			}
 		}
-		leaf = leafStep(v.catalogTree, nd.desc.FLink, &steps)
+		leaf = leafStep(v.catalogTree, leaf, nd.desc.FLink, &steps)
 	}
-	return nil, false, nil
+	return nil, false, steps.err
 }
 
 // --- optional capabilities ---
@@ -735,9 +722,12 @@ func (v *Volume) Truncate(p string, newSize int64) error {
 	}
 	// newSize is the caller's number: refuse what the volume cannot hold BEFORE
 	// allocating a buffer of that size (Truncate(p, 1<<40) was a memory bomb).
+	// The resized copy is written beside the old one (putFile), so it must fit
+	// in the free blocks alone.
 	bs := int64(v.vh.BlockSize)
-	if newSize/bs > int64(v.vh.TotalBlocks) {
-		return fmt.Errorf("%w: %d bytes exceed the %d-block volume", ErrNoSpace, newSize, v.vh.TotalBlocks)
+	need := newSize/bs + min(newSize%bs, 1)
+	if free := int64(v.freeBlocks()); need > free {
+		return fmt.Errorf("%w: %d bytes need %d blocks, %d free", ErrNoSpace, newSize, need, free)
 	}
 	// Read existing content, resize, rewrite via overwrite.
 	old, err := v.dataForkFor(rec.file)
@@ -786,7 +776,7 @@ func (v *Volume) Label() string {
 				return ""
 			}
 		}
-		leaf = leafStep(v.catalogTree, nd.desc.FLink, &steps)
+		leaf = leafStep(v.catalogTree, leaf, nd.desc.FLink, &steps)
 	}
 	return ""
 }

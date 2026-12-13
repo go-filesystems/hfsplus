@@ -158,9 +158,9 @@ func (t *btree) overflowExtents(fileID uint32, forkType uint8, startBlock uint32
 				out = append(out, ed)
 			}
 		}
-		leaf = leafStep(t, nd.desc.FLink, &steps)
+		leaf = leafStep(t, leaf, nd.desc.FLink, &steps)
 	}
-	return out, nil
+	return out, steps.err
 }
 
 // resolveForkExtents assembles the full ordered extent list for a fork: the up

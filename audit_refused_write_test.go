@@ -4,7 +4,6 @@
 package hfsplus
 
 import (
-	"bytes"
 	"errors"
 	"runtime/debug"
 	"testing"
@@ -42,34 +41,6 @@ func TestWriteFileNoSpaceKeepsFile(t *testing.T) {
 	// The refusal leaves the volume writable and consistent.
 	if err := v.WriteFile("/g", []byte("next"), 0o644); err != nil {
 		t.Fatalf("write after a refusal: %v", err)
-	}
-}
-
-// The overwrite that does not fit beside the old file but fits in the space the
-// old one frees must still succeed (it did before the fix) and read back whole.
-func TestWriteFileOverwriteNearFullStillWorks(t *testing.T) {
-	// A 4 MiB volume has ~762 free 4 KiB blocks: 2 MiB (512) does not fit twice.
-	v := openMem(t, 4<<20, FormatConfig{Label: "A"})
-	defer v.Close()
-	big := bytes.Repeat([]byte{0xA5}, 2<<20)
-	if err := v.WriteFile("/f", big, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	big2 := bytes.Repeat([]byte{0x5A}, 2<<20)
-	if err := v.WriteFile("/f", big2, 0o644); err != nil {
-		t.Fatalf("same-size overwrite of a 2 MiB file on a 4 MiB volume: %v", err)
-	}
-	got, err := v.ReadFile("/f")
-	if err != nil || !bytes.Equal(got, big2) {
-		t.Fatalf("ReadFile after overwrite: len %d, err %v", len(got), err)
-	}
-	// And one that fits in neither way is refused with the old content intact.
-	if err := v.WriteFile("/f", bytes.Repeat([]byte{1}, 3584<<10), 0o644); !errors.Is(err, ErrNoSpace) {
-		t.Fatalf("err = %v, want ErrNoSpace", err)
-	}
-	got, err = v.ReadFile("/f")
-	if err != nil || !bytes.Equal(got, big2) {
-		t.Fatalf("ReadFile after refusal: len %d, err %v", len(got), err)
 	}
 }
 

@@ -217,25 +217,33 @@ func (t *btree) maxNodes() int {
 // disk, so a link pointing backwards turns the chain into a cycle. Before this
 // guard a 21-byte corruption of a single node made Label and the catalog
 // searches spin forever on an otherwise valid image -- a hang, not a slow path.
-func leafStep(t *btree, next uint32, w *leafWalk) uint32 {
+//
+// cur is the node just read and next its FLink. A walk that stops on a cycle or
+// on the step bound records ErrCorrupt in w.err: the caller returns it, so a
+// truncated listing is never reported as a complete one.
+func leafStep(t *btree, cur, next uint32, w *leafWalk) uint32 {
 	w.steps++
-	if w.steps >= t.maxNodes() {
+	if next == 0 {
 		return 0
 	}
-	if next == 0 {
+	if w.steps >= t.maxNodes() {
+		w.err = fmt.Errorf("%w: leaf chain longer than the %d-node tree", ErrCorrupt, t.maxNodes())
 		return 0
 	}
 	// A revisit is a cycle: every further lap would re-append the same
 	// children, so the step bound alone still amplified memory by up to
-	// maxNodes laps (audit 2026-12-11 L3). The set holds at most maxNodes
-	// distinct numbers, itself bounded by the image size.
+	// maxNodes laps (audit 2026-12-11 L3). The node just read goes in the set
+	// too, so a link back to the FIRST leaf is a revisit as well (review of
+	// PR #85). The set holds at most maxNodes distinct numbers, itself bounded
+	// by the image size.
 	if w.seen == nil {
 		w.seen = make(map[uint32]struct{})
 	}
+	w.seen[cur] = struct{}{}
 	if _, dup := w.seen[next]; dup {
+		w.err = fmt.Errorf("%w: leaf chain cycles back to node %d", ErrCorrupt, next)
 		return 0
 	}
-	w.seen[next] = struct{}{}
 	return next
 }
 
@@ -243,4 +251,5 @@ func leafStep(t *btree, next uint32, w *leafWalk) uint32 {
 type leafWalk struct {
 	steps int
 	seen  map[uint32]struct{}
+	err   error // why the walk stopped early, if it did
 }
