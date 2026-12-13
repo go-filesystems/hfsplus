@@ -79,6 +79,16 @@ func TestLeafStepStopsOnRevisit(t *testing.T) {
 	if laps != tr.maxNodes() {
 		t.Errorf("an endless chain was walked %d times, want exactly maxNodes() = %d", laps, tr.maxNodes())
 	}
+	// The end of the chain (next == 0) is a plain stop: it must not allocate
+	// the seen set (a one-leaf tree is the common case) nor record node 0.
+	if n := testing.AllocsPerRun(20, func() {
+		var e leafWalk
+		if leafStep(tr, 0, &e) != 0 || e.seen != nil {
+			t.Error("end of chain recorded in the seen set")
+		}
+	}); n != 0 {
+		t.Errorf("ending a walk allocated %v times, want 0", n)
+	}
 	// A straight chain must still be walked in full.
 	straight := map[uint32]uint32{1: 2, 2: 3, 3: 4, 4: 0}
 	w = leafWalk{}
