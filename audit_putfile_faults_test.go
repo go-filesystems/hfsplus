@@ -179,7 +179,11 @@ func TestTruncateBoundIsTheFreeSpace(t *testing.T) {
 		t.Fatal(err)
 	}
 	bs := int64(v.vh.BlockSize)
-	free := int64(v.freeBlocks())
+	nfree, err := v.freeBlocks()
+	if err != nil {
+		t.Fatal(err)
+	}
+	free := int64(nfree)
 	precheck := func(err error) bool { return err != nil && strings.Contains(err.Error(), " free") }
 	for _, size := range []int64{free*bs + 1, (free + 1) * bs, (2 << 20) * bs} {
 		if err := v.Truncate("/f", size); !errors.Is(err, ErrNoSpace) || !precheck(err) {

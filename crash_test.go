@@ -121,7 +121,9 @@ func (c consistency) check(path string) string {
 		return "does not open for writing: " + err.Error()
 	}
 	defer w.Close()
-	w.reconcileFreeBlocks()
+	if err := w.reconcileFreeBlocks(); err != nil {
+		return "bitmap does not count: " + err.Error()
+	}
 	if w.vh.FreeBlocks != free {
 		return fmt.Sprintf("freeBlocks %d, bitmap has %d free", free, w.vh.FreeBlocks)
 	}
@@ -327,7 +329,9 @@ func TestInPlaceFreeBlocksReconciled(t *testing.T) {
 	}
 	defer w.Close()
 	have := w.vh.FreeBlocks
-	w.reconcileFreeBlocks()
+	if err := w.reconcileFreeBlocks(); err != nil {
+		t.Fatal(err)
+	}
 	if have != w.vh.FreeBlocks || have == 1 {
 		t.Errorf("freeBlocks = %d after the write, the bitmap has %d free", have, w.vh.FreeBlocks)
 	}

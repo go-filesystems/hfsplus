@@ -111,9 +111,9 @@ func (v *Volume) SetFinderInfo(p string, info [finderInfoLen]byte) error {
 // the volume label), which is also what SetLabel manipulates.
 func (v *Volume) finderInfoKey(p string) (uint32, string, error) {
 	if len(splitPath(p)) == 0 {
-		label := v.Label()
-		if label == "" {
-			return 0, "", fmt.Errorf("%w: root folder record missing", ErrCorrupt)
+		label, err := v.LabelErr()
+		if err != nil {
+			return 0, "", err
 		}
 		return cnidRootParent, label, nil
 	}
