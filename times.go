@@ -2,6 +2,7 @@ package hfsplus
 
 import (
 	"encoding/binary"
+	"fmt"
 	"time"
 
 	filesystem "github.com/go-filesystems/interface"
@@ -38,6 +39,11 @@ func (v *Volume) Times(path string) (filesystem.FileTimes, error) {
 	case r.rec.folder != nil:
 		return decodeHFSTimes(r.rec.folder.dates[:]), nil
 	case r.rec.file != nil:
+		if isHardLink(r.rec.file) {
+			// The link record's dates are not the file's: those live on the
+			// indirect node, which this package does not resolve (issue #94).
+			return filesystem.FileTimes{}, fmt.Errorf("%w: hard link", ErrUnsupported)
+		}
 		return decodeHFSTimes(r.rec.file.dates[:]), nil
 	}
 	return filesystem.FileTimes{}, nil
