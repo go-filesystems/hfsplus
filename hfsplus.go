@@ -610,6 +610,11 @@ func (v *Volume) lookupPath(path string) (resolved, error) {
 		case rec.folder != nil:
 			parent = rec.folder.folderID
 		case rec.file != nil:
+			if i != len(parts)-1 && isDirHardLink(rec.file) {
+				// A directory, but reached through a link this package does
+				// not resolve (issue #94).
+				return resolved{}, fmt.Errorf("%w: directory hard link %q", ErrUnsupported, name)
+			}
 			if i != len(parts)-1 {
 				return resolved{}, fmt.Errorf("%w: %q", ErrNotDirectory, name)
 			}
@@ -650,6 +655,9 @@ func (v *Volume) ListDir(path string) ([]filesystem.DirEntry, error) {
 			if isSymlinkMode(c.rec.file.permMode) {
 				ftype = ftSymlink
 			}
+			if isDirHardLink(c.rec.file) {
+				ftype = ftDir
+			}
 		default:
 			continue
 		}
@@ -672,6 +680,11 @@ func (v *Volume) Stat(path string) (filesystem.Stat, error) {
 		}
 		return filesystem.NewStat(mode, 0, uint64(r.rec.folder.folderID)), nil
 	case r.rec.file != nil:
+		// A compressed file's size is in its decmpfs header and a hard link's
+		// in its inode; the data fork of either says 0 (issue #94).
+		if err := unsupportedFile(r.rec.file); err != nil {
+			return nil, err
+		}
 		mode := r.rec.file.permMode
 		if mode == 0 {
 			mode = modeFileDefault
@@ -710,6 +723,25 @@ func (v *Volume) ReadFile(path string) ([]byte, error) {
 	return f.readAll()
 }
 
+// isDirHardLink reports whether cf is a directory hard link: the file record
+// that stands in its parent for a directory inode.
+func isDirHardLink(cf *catalogFile) bool {
+	return cf.fileType == dirLinkFileType && isHardLink(cf)
+}
+
+// refuseHardLinkRecord refuses a metadata edit of the raw catalog record body:
+// on a hard-link record the BSD, date and Finder fields belong to the link, not
+// to the inode it names (the BSD special/owner words hold the link chain, the
+// Finder type and creator mark it as a link), so writing them corrupts the
+// chain or turns the link into an empty regular file (issue #94).
+func refuseHardLinkRecord(body []byte) error {
+	rec, ok := parseCatalogRecord(body)
+	if ok && rec.file != nil && isHardLink(rec.file) {
+		return fmt.Errorf("%w: hard link", ErrUnsupported)
+	}
+	return nil
+}
+
 // ReadLink returns the target of a symbolic link. HFS+ stores the target as
 // the data-fork contents of a file whose BSD mode marks it S_IFLNK.
 func (v *Volume) ReadLink(path string) (string, error) {
@@ -719,6 +751,9 @@ func (v *Volume) ReadLink(path string) (string, error) {
 	}
 	if r.rec.file == nil || !isSymlinkMode(r.rec.file.permMode) {
 		return "", fmt.Errorf("%w: %s", ErrNotSymlink, path)
+	}
+	if err := unsupportedFile(r.rec.file); err != nil {
+		return "", err
 	}
 	f, err := v.dataForkFor(r.rec.file)
 	if err != nil {

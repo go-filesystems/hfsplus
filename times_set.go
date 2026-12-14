@@ -79,10 +79,15 @@ func (v *Volume) Chtimes(p string, atime, mtime time.Time) error {
 	if err != nil {
 		return err
 	}
-	if _, found, err := v.lookupChild(parent, name); err != nil {
+	rec, found, err := v.lookupChild(parent, name)
+	if err != nil {
 		return err
-	} else if !found {
+	}
+	if !found {
 		return fmt.Errorf("%w: %q", ErrNotFound, name)
+	}
+	if rec.file != nil && isHardLink(rec.file) {
+		return fmt.Errorf("%w: hard link", ErrUnsupported)
 	}
 	if atime.IsZero() && mtime.IsZero() {
 		return nil

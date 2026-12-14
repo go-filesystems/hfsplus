@@ -88,6 +88,9 @@ func (v *Volume) SetFinderInfo(p string, info [finderInfoLen]byte) error {
 	if len(body) < finderInfoOffset+finderInfoLen {
 		return fmt.Errorf("%w: catalog record too short for Finder info", ErrCorrupt)
 	}
+	if err := refuseHardLinkRecord(body); err != nil {
+		return err
+	}
 	updated := append([]byte(nil), body...)
 	copy(updated[finderInfoOffset:finderInfoOffset+finderInfoLen], info[:])
 

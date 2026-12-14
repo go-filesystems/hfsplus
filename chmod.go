@@ -81,6 +81,9 @@ func (v *Volume) patchBSD(p string, mutate func(data []byte)) error {
 	if len(body) < bsdInfoEnd || (int16(binary.BigEndian.Uint16(body)) != recordFile && int16(binary.BigEndian.Uint16(body)) != recordFolder) {
 		return fmt.Errorf("%w: %q has no BSD info", ErrCorrupt, name)
 	}
+	if err := refuseHardLinkRecord(body); err != nil {
+		return err
+	}
 	t, err := v.begin()
 	if err != nil {
 		return err
