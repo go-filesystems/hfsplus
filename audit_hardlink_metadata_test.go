@@ -161,17 +161,41 @@ func TestLookupThroughADirectoryHardLinkIsUnsupported(t *testing.T) {
 		{"file hard link", patchFileHardLink, ErrNotDirectory},
 		{"folder alias", patchAlias, ErrNotDirectory},
 	}
+	// The read calls resolve through lookupPath, the write and metadata calls
+	// through resolveParent: both must give the same answer.
+	const p = "/zz.txt/inner"
+	var when time.Time
+	calls := []struct {
+		name string
+		call func(v *Volume) error
+	}{
+		{"Stat", func(v *Volume) error { _, err := v.Stat(p); return err }},
+		{"WriteFile", func(v *Volume) error { return v.WriteFile(p, []byte("x"), 0o644) }},
+		{"MkDir", func(v *Volume) error { return v.MkDir(p, 0o755) }},
+		{"DeleteFile", func(v *Volume) error { return v.DeleteFile(p) }},
+		{"DeleteDir", func(v *Volume) error { return v.DeleteDir(p) }},
+		{"Rename", func(v *Volume) error { return v.Rename(p, "/moved") }},
+		{"Symlink", func(v *Volume) error { return v.Symlink("t", p) }},
+		{"Truncate", func(v *Volume) error { return v.Truncate(p, 0) }},
+		{"Chmod", func(v *Volume) error { return v.Chmod(p, 0o600) }},
+		{"Chown", func(v *Volume) error { return v.Chown(p, 1, 1) }},
+		{"Chtimes", func(v *Volume) error { return v.Chtimes(p, when, when) }},
+		{"FinderInfo", func(v *Volume) error { _, err := v.FinderInfo(p); return err }},
+		{"SetFinderInfo", func(v *Volume) error { return v.SetFinderInfo(p, [finderInfoLen]byte{}) }},
+	}
 	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			v := patchedFileImage(t, c.patch)
-			_, err := v.Stat("/zz.txt/inner")
-			if !errors.Is(err, c.want) {
-				t.Fatalf("Stat through it: %v, want %v", err, c.want)
-			}
-			if c.want == ErrUnsupported && errors.Is(err, ErrNotDirectory) {
-				t.Errorf("%v also claims ErrNotDirectory", err)
-			}
-		})
+		for _, k := range calls {
+			t.Run(c.name+"/"+k.name, func(t *testing.T) {
+				v := patchedFileImage(t, c.patch)
+				err := k.call(v)
+				if !errors.Is(err, c.want) {
+					t.Fatalf("%s through it: %v, want %v", k.name, err, c.want)
+				}
+				if c.want == ErrUnsupported && errors.Is(err, ErrNotDirectory) {
+					t.Errorf("%v also claims ErrNotDirectory", err)
+				}
+			})
+		}
 	}
 }
 

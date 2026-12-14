@@ -165,6 +165,11 @@ func (v *Volume) resolveParent(p string) (uint32, string, error) {
 		if !found {
 			return 0, "", fmt.Errorf("%w: %q", ErrNotFound, comp)
 		}
+		if rec.file != nil && isDirHardLink(rec.file) {
+			// A directory, but reached through a link this package does not
+			// resolve (issue #94): the same answer lookupPath gives.
+			return 0, "", fmt.Errorf("%w: directory hard link %q", ErrUnsupported, comp)
+		}
 		if rec.folder == nil {
 			return 0, "", fmt.Errorf("%w: %q", ErrNotDirectory, comp)
 		}
