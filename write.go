@@ -55,7 +55,11 @@ func (v *Volume) begin() (*txn, error) {
 			return nil, err
 		}
 	}
-	v.freeBlocks()
+	// Every mutation allocates or frees blocks through the bitmap: one that
+	// cannot be counted refuses the transaction before anything is staged.
+	if _, err := v.freeBlocks(); err != nil {
+		return nil, err
+	}
 	alc, err := v.newAllocator()
 	if err != nil {
 		return nil, err
@@ -290,13 +294,17 @@ func (v *Volume) putFile(parent uint32, name string, old *catalogFile, data []by
 
 // freeBlocks returns the volume's free-block count as the allocation bitmap
 // states it, reconciling the header's value first: a crafted header can claim
-// more free space than the bitmap has.
-func (v *Volume) freeBlocks() uint32 {
+// more free space than the bitmap has. If the bitmap cannot be counted the
+// error is returned and the header's value is not: nothing may be sized from
+// it. A failed count is not latched, so the next call reads the bitmap again.
+func (v *Volume) freeBlocks() (uint32, error) {
 	if !v.reconciled {
+		if err := v.reconcileFreeBlocks(); err != nil {
+			return 0, err
+		}
 		v.reconciled = true
-		v.reconcileFreeBlocks()
 	}
-	return v.vh.FreeBlocks
+	return v.vh.FreeBlocks, nil
 }
 
 // abort drops every uncommitted edit and re-reads the volume as it is on disk,
@@ -735,7 +743,11 @@ func (v *Volume) Truncate(p string, newSize int64) error {
 	// in the free blocks alone.
 	bs := int64(v.vh.BlockSize)
 	need := newSize/bs + min(newSize%bs, 1)
-	if free := int64(v.freeBlocks()); need > free {
+	free, err := v.freeBlocks()
+	if err != nil {
+		return err
+	}
+	if need > int64(free) {
 		return fmt.Errorf("%w: %d bytes need %d blocks, %d free", ErrNoSpace, newSize, need, free)
 	}
 	// Read existing content, resize, rewrite via overwrite.
@@ -760,18 +772,27 @@ func (v *Volume) Truncate(p string, newSize int64) error {
 	return v.putFile(parent, name, rec.file, content, mode)
 }
 
-// Label returns the volume label (the root folder's name in the catalog).
+// Label returns the volume label (the root folder's name in the catalog), or ""
+// if the catalog cannot be read. LabelErr says why.
 func (v *Volume) Label() string {
+	label, _ := v.LabelErr()
+	return label
+}
+
+// LabelErr returns the volume label (the root folder's name in the catalog). A
+// catalog that cannot be read, whose leaf chain is cyclic or longer than the
+// tree, or that has no root folder record is an error, never an empty label.
+func (v *Volume) LabelErr() (string, error) {
 	// The root folder record is keyed (parent=1, name=label).
 	leaf, err := v.catalogTree.findLeaf(catalogKey{parentID: cnidRootParent})
 	if err != nil {
-		return ""
+		return "", err
 	}
 	var steps leafWalk
 	for leaf != 0 {
 		nd, err := v.catalogTree.readNode(leaf)
 		if err != nil {
-			return ""
+			return "", err
 		}
 		for _, r := range nd.records {
 			k, ok := keyFromRecord(r)
@@ -779,16 +800,22 @@ func (v *Volume) Label() string {
 				continue
 			}
 			if k.parentID == cnidRootParent {
-				return k.name
+				return k.name, nil
 			}
 			if k.parentID > cnidRootParent {
-				return ""
+				return "", errRootMissing
 			}
 		}
 		leaf = leafStep(v.catalogTree, leaf, nd.desc.FLink, &steps)
 	}
-	return ""
+	if steps.err != nil {
+		return "", steps.err
+	}
+	return "", errRootMissing
 }
+
+// errRootMissing reports a catalog with no root folder record (parent=1).
+var errRootMissing = fmt.Errorf("%w: root folder record missing", ErrCorrupt)
 
 // SetLabel renames the volume. The label lives as the root folder's catalog
 // key (parent=1, name=label); SetLabel rewrites that key (and the root thread
@@ -804,7 +831,10 @@ func (v *Volume) SetLabel(label string) error {
 	if utf16Len(label) > 255 {
 		return fmt.Errorf("%w: label too long", ErrCorrupt)
 	}
-	old := v.Label()
+	old, err := v.LabelErr()
+	if err != nil {
+		return err
+	}
 	if old == label {
 		return nil
 	}

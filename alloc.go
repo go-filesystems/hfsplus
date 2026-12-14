@@ -107,27 +107,30 @@ func (v *Volume) newAllocator() (*allocator, error) {
 // volume header's freeBlocks agree with it, so the delta bookkeeping of the
 // allocator starts from the truth and the next commit rewrites a wrong count (as
 // the old whole-bitmap flush did on every commit). It reads the bitmap once, in
-// chunks; if the bitmap cannot be read the header's count stands and the
-// allocator reports the problem when it is used.
-func (v *Volume) reconcileFreeBlocks() {
+// chunks. A bitmap that cannot be read, or that is shorter than TotalBlocks
+// bits, is an error: the header's count is never trusted in its place, since a
+// crafted header can claim more free space than the volume has (issue #92).
+func (v *Volume) reconcileFreeBlocks() error {
 	a, err := v.newAllocator()
 	if err != nil {
-		return
+		return err
 	}
 	var free uint32
 	for n := uint32(0); n < a.bits; n += 8 {
 		b, ok := a.byteAt(int64(n / 8))
 		if !ok {
-			return
+			if a.err != nil {
+				return a.err
+			}
+			return fmt.Errorf("%w: allocation bitmap holds %d bytes, %d blocks need %d", ErrCorrupt, a.size, a.bits, (int64(a.bits)+7)/8)
 		}
 		if rest := a.bits - n; rest < 8 {
 			b |= 0xFF >> rest // bits past the last block do not count
 		}
 		free += uint32(8 - bits.OnesCount8(b))
 	}
-	if a.err == nil {
-		v.vh.FreeBlocks = free
-	}
+	v.vh.FreeBlocks = free
+	return nil
 }
 
 // chunkAt maps bitmap chunk idx to its absolute image offset and length.

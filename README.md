@@ -50,8 +50,9 @@ correctness test.
 - Generic HFS+ B-tree node read/write (descriptor + trailing record-offset table) shared by the catalog and extents-overflow trees.
 - Catalog & extents-overflow B-trees: index descent, leaf scan, **insert/delete with leaf and index node splitting, index-record propagation, new-root growth, node-underflow rebalancing (rotate/merge), emptied-node freeing, and tree-height shrink**; folder/file/thread records; valence and HasFolderCount maintenance.
 - **Growable B-tree files** — when a tree exhausts its node reservation it allocates more blocks, extends its backing fork's extents (inline, then spilling into the extents-overflow tree), grows the node-allocation bitmap (adding map nodes), and updates the header-node `totalNodes`/`freeNodes` and the volume-header special-file fork descriptor + `freeBlocks`.
-- Allocation bitmap allocate/free of contiguous runs **and multi-fragment allocations** with `freeBlocks` sync.
+- Allocation bitmap allocate/free of contiguous runs **and multi-fragment allocations** with `freeBlocks` sync. The free count is taken from the bitmap, never from the volume header: a bitmap that cannot be read, or is shorter than `TotalBlocks` bits, refuses every mutation (and the `Truncate` space bound) with the error instead of trusting the header's `FreeBlocks`.
 - Pure-Go `Format`/`Mkfs`; `WriteFile`/`MkDir`/`DeleteFile`/`DeleteDir`/`Rename`; `SetLabel`/`Symlink`/`Truncate`.
+- `Label()` returns `""` when the catalog cannot be read; `LabelErr()` returns the reason (`ErrCorrupt` for a cyclic or over-long leaf chain or a missing root folder record), and `SetLabel` refuses such a catalog.
 - File read/write: data-fork **inline extents plus extents-overflow continuation for both reading and writing** fragmented forks — a written file needing more than eight extents fills the inline descriptors and inserts the remainder into the extents-overflow B-tree, round-tripping exactly.
 
 **Out of scope** (as with the `btrfs`/`xfs` siblings — these are deliberate non-goals, not partial implementations):
@@ -413,6 +414,7 @@ ordered path instead (in place, barrier, then the transaction).
 | `FormatAppleDmg(path, size, cfg)` | Optional darwin-only `hdiutil` alternative |
 | `(*Volume) WriteFile / MkDir / DeleteFile / DeleteDir / Rename` | Mutate the volume |
 | `(*Volume) SetLabel / Symlink / Truncate` | Optional `Labeller` / `Symlinker` / `Truncater` capabilities |
+| `(*Volume) Label() string` / `LabelErr() (string, error)` | The volume label; `Label` returns `""` on an unreadable catalog, `LabelErr` returns why (`ErrCorrupt`) |
 | `(*Volume) Sync() error` | Final fsync; at `DurabilityMounted`/`DurabilityLazy` also makes everything durable and restores the clean marks. Over a writable `io.WriterAt` with no `Sync` it returns `ErrSyncUnsupported` (wraps `errors.ErrUnsupported`) rather than nil: nothing was made durable. `Close`, `SetDurability` and `Batch` still settle through it without error |
 | `(*Volume) JournalWritesReason() error` | nil when commits go through the journal (default on a journaled volume, v0.18.0), `ErrReadOnly` on a read-only volume, else why the volume writes directly (wraps `ErrJournalWritesUnavailable`) |
 | `(*Volume) SetDurability(Durability) error` / `Durability()` | Choose `DurabilityStrict` (default), `DurabilityMounted` or `DurabilityLazy`; see "Durability levels" |
