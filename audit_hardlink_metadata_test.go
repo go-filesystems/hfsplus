@@ -28,7 +28,7 @@ var (
 )
 
 // Issue #94 (1): on a hard-link record the BSD, date and Finder fields belong to
-// the link, so the metadata setters refuse it and leave the image untouched;
+// the link, so the metadata setters and getters refuse it and leave the image untouched;
 // a compressed file's record is the file's own metadata and stays editable, and
 // so does a Finder alias that merely shares the directory link's type/creator.
 func TestMetadataSettersRefuseAHardLinkRecord(t *testing.T) {
@@ -45,6 +45,10 @@ func TestMetadataSettersRefuseAHardLinkRecord(t *testing.T) {
 			copy(info[:], "TEXTttxt")
 			return v.SetFinderInfo("/zz.txt", info)
 		}},
+		// The getters of the same fields refuse it too, rather than return the
+		// link's dates or its "hlnkhfs+" marker as the file's.
+		{"Times", func(v *Volume) error { _, err := v.Times("/zz.txt"); return err }},
+		{"FinderInfo", func(v *Volume) error { _, err := v.FinderInfo("/zz.txt"); return err }},
 	}
 	cases := []struct {
 		name  string

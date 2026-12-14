@@ -61,6 +61,10 @@ func (v *Volume) FinderInfo(p string) ([finderInfoLen]byte, error) {
 	if len(body) < finderInfoOffset+finderInfoLen {
 		return out, fmt.Errorf("%w: catalog record too short for Finder info", ErrCorrupt)
 	}
+	// A hard link's Finder bytes are the link marker, not the file's.
+	if err := refuseHardLinkRecord(body); err != nil {
+		return out, err
+	}
 	copy(out[:], body[finderInfoOffset:finderInfoOffset+finderInfoLen])
 	return out, nil
 }
