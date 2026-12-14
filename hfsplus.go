@@ -744,7 +744,7 @@ func isSymlinkMode(mode uint16) bool {
 const ufCompressed = 0x20
 
 // Finder type/creator codes of the hard-link records (TN1150 "Hard Links";
-// hfs_format.h kHardLinkFileType, kHFSPlusCreator, kHFSAliasType,
+// hfs_format.h kHardLinkFileType, kHFSPlusCreator; hfs_catalog.h kHFSAliasType,
 // kHFSAliasCreator). A file hard link is an empty file whose BSD special field
 // names an inode in the private metadata directory; a directory hard link
 // points the same way at a directory inode.
@@ -755,11 +755,19 @@ const (
 	dirLinkCreator   = 0x4D414353 // 'MACS'
 )
 
+// hasLinkChain is kHFSHasLinkChainMask (hfs_format.h) in the catalog record's
+// flags.
+const hasLinkChain = 0x0020
+
 func isCompressed(cf *catalogFile) bool { return cf.ownerFlags&ufCompressed != 0 }
 
+// isHardLink follows xnu's hfs_catalog.c (cat_lookupbykey,
+// getentriesattr_callback): a file hard link is known by its type and creator;
+// a directory hard link also needs kHFSHasLinkChainMask, because 'fdrp'/'MACS'
+// alone is an ordinary Finder folder alias, which is a regular file.
 func isHardLink(cf *catalogFile) bool {
 	return (cf.fileType == hardLinkFileType && cf.creator == hfsPlusCreator) ||
-		(cf.fileType == dirLinkFileType && cf.creator == dirLinkCreator)
+		(cf.fileType == dirLinkFileType && cf.creator == dirLinkCreator && cf.flags&hasLinkChain != 0)
 }
 
 // unsupportedFile returns ErrUnsupported for a file record whose data fork is

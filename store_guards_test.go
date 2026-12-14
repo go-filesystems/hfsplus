@@ -376,9 +376,16 @@ func TestCompressedAndHardLinkFilesAreRefused(t *testing.T) {
 			binary.BigEndian.PutUint32(r[52:], hfsPlusCreator)
 		}, ErrUnsupported},
 		{"directory hard link", func(r []byte) {
+			binary.BigEndian.PutUint16(r[2:], binary.BigEndian.Uint16(r[2:])|hasLinkChain)
 			binary.BigEndian.PutUint32(r[48:], dirLinkFileType)
 			binary.BigEndian.PutUint32(r[52:], dirLinkCreator)
 		}, ErrUnsupported},
+		// A Finder folder alias carries 'fdrp'/'MACS' too, but no link chain:
+		// it is a regular file and stays readable, writable and deletable.
+		{"folder alias", func(r []byte) {
+			binary.BigEndian.PutUint32(r[48:], dirLinkFileType)
+			binary.BigEndian.PutUint32(r[52:], dirLinkCreator)
+		}, nil},
 		// Issue #86: 0x0020 in the record's flags is kHFSHasLinkChainMask, which
 		// says nothing about the content; such a file reads and writes normally.
 		{"link-chain flag only", func(r []byte) {

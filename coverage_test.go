@@ -146,16 +146,19 @@ func TestIsCompressedReadsTheOwnerFlags(t *testing.T) {
 func TestIsHardLinkReadsTheFinderTypeAndCreator(t *testing.T) {
 	for _, c := range []struct {
 		typ, creator uint32
+		flags        uint16
 		want         bool
 	}{
-		{hardLinkFileType, hfsPlusCreator, true},
-		{dirLinkFileType, dirLinkCreator, true},
-		{hardLinkFileType, dirLinkCreator, false},
-		{dirLinkFileType, hfsPlusCreator, false},
-		{0, 0, false},
+		{hardLinkFileType, hfsPlusCreator, 0, true},
+		{dirLinkFileType, dirLinkCreator, hasLinkChain, true},
+		// A Finder folder alias: same type and creator, no link chain.
+		{dirLinkFileType, dirLinkCreator, 0, false},
+		{hardLinkFileType, dirLinkCreator, hasLinkChain, false},
+		{dirLinkFileType, hfsPlusCreator, hasLinkChain, false},
+		{0, 0, hasLinkChain, false},
 	} {
-		if got := isHardLink(&catalogFile{fileType: c.typ, creator: c.creator}); got != c.want {
-			t.Errorf("isHardLink(%08x, %08x) = %v, want %v", c.typ, c.creator, got, c.want)
+		if got := isHardLink(&catalogFile{fileType: c.typ, creator: c.creator, flags: c.flags}); got != c.want {
+			t.Errorf("isHardLink(%08x, %08x, flags %04x) = %v, want %v", c.typ, c.creator, c.flags, got, c.want)
 		}
 	}
 }
