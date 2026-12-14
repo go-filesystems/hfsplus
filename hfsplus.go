@@ -700,8 +700,8 @@ func (v *Volume) ReadFile(path string) ([]byte, error) {
 	if r.rec.file == nil {
 		return nil, fmt.Errorf("%w: %s", ErrNotRegular, path)
 	}
-	if isCompressed(r.rec.file.flags) {
-		return nil, fmt.Errorf("%w: compressed fork", ErrUnsupported)
+	if err := unsupportedFile(r.rec.file); err != nil {
+		return nil, err
 	}
 	f, err := v.dataForkFor(r.rec.file)
 	if err != nil {
@@ -736,12 +736,54 @@ func isSymlinkMode(mode uint16) bool {
 	return mode&0xF000 == sIFLNK
 }
 
-// kFileFlagCompressed marks a file whose data is stored via decmpfs
-// compression (HFSPlusCatalogFile.flags bit 0x0020). We surface it as
-// unsupported rather than returning garbage.
-const kFileFlagCompressed = 0x0020
+// ufCompressed is UF_COMPRESSED (sys/stat.h): the file's data is stored by
+// decmpfs in its com.apple.decmpfs extended attribute or its resource fork, and
+// its data fork is empty. The bit lives in HFSPlusBSDInfo.ownerFlags, NOT in the
+// catalog record's flags: bit 0x0020 there is kHFSHasLinkChainMask
+// (hfs_format.h), set on every hard-link record (issue #86).
+const ufCompressed = 0x20
 
-func isCompressed(flags uint16) bool { return flags&kFileFlagCompressed != 0 }
+// Finder type/creator codes of the hard-link records (TN1150 "Hard Links";
+// hfs_format.h kHardLinkFileType, kHFSPlusCreator; hfs_catalog.h kHFSAliasType,
+// kHFSAliasCreator). A file hard link is an empty file whose BSD special field
+// names an inode in the private metadata directory; a directory hard link
+// points the same way at a directory inode.
+const (
+	hardLinkFileType = 0x686C6E6B // 'hlnk'
+	hfsPlusCreator   = 0x6866732B // 'hfs+'
+	dirLinkFileType  = 0x66647270 // 'fdrp'
+	dirLinkCreator   = 0x4D414353 // 'MACS'
+)
+
+// hasLinkChain is kHFSHasLinkChainMask (hfs_format.h) in the catalog record's
+// flags.
+const hasLinkChain = 0x0020
+
+func isCompressed(cf *catalogFile) bool { return cf.ownerFlags&ufCompressed != 0 }
+
+// isHardLink follows xnu's hfs_catalog.c (cat_lookupbykey,
+// getentriesattr_callback): a file hard link is known by its type and creator;
+// a directory hard link also needs kHFSHasLinkChainMask, because 'fdrp'/'MACS'
+// alone is an ordinary Finder folder alias, which is a regular file.
+func isHardLink(cf *catalogFile) bool {
+	return (cf.fileType == hardLinkFileType && cf.creator == hfsPlusCreator) ||
+		(cf.fileType == dirLinkFileType && cf.creator == dirLinkCreator && cf.flags&hasLinkChain != 0)
+}
+
+// unsupportedFile returns ErrUnsupported for a file record whose data fork is
+// not its content: a decmpfs-compressed file or a hard link. Reading the data
+// fork of either would return empty (or wrong) bytes without an error, and
+// rewriting or removing either would leave its decmpfs attribute, resource fork
+// or inode link count behind (#90).
+func unsupportedFile(cf *catalogFile) error {
+	switch {
+	case isCompressed(cf):
+		return fmt.Errorf("%w: compressed fork", ErrUnsupported)
+	case isHardLink(cf):
+		return fmt.Errorf("%w: hard link", ErrUnsupported)
+	}
+	return nil
+}
 
 // Mutating methods (WriteFile, MkDir, DeleteFile, DeleteDir, Rename) plus the
 // optional Symlinker/Truncater/Labeller capabilities live in write.go. On a

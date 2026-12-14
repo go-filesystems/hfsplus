@@ -44,7 +44,8 @@
 //
 //   - decmpfs compression, resource forks, extended attributes and
 //     indirect-node hardlink following are not implemented; see the README
-//     Status section. Journaling IS implemented: a non-empty HFSJ journal is
+//     Status section. A compressed file or a hard-link record is refused with
+//     ErrUnsupported by every read or replace of its data fork. Journaling IS implemented: a non-empty HFSJ journal is
 //     replayed (WithJournalReplay, and at a writable open) and a journaled
 //     volume is written through its journal (EnableJournalWrites). A writable
 //     open refuses with ErrJournaled a journal that cannot be verified, one

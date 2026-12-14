@@ -80,6 +80,10 @@ type catalogFile struct {
 	dataFork forkData
 	rsrcFork forkData
 	permMode uint16 // BSD mode from HFSPlusBSDInfo
+
+	ownerFlags uint8  // HFSPlusBSDInfo.ownerFlags (record byte 41): UF_* bits
+	fileType   uint32 // userInfo FInfo.fdType (record bytes 48..52)
+	creator    uint32 // userInfo FInfo.fdCreator (record bytes 52..56)
 }
 
 // Decoded record union: exactly one of folder/file/thread is set.
@@ -138,6 +142,9 @@ func parseCatalogRecord(data []byte) (catalogRecord, bool) {
 		// fileMode lives at offset 42 within the record (HFSPlusBSDInfo starts
 		// at 32; fileMode is at +10).
 		cf.permMode = binary.BigEndian.Uint16(data[42:44])
+		cf.ownerFlags = data[41]
+		cf.fileType = binary.BigEndian.Uint32(data[48:52])
+		cf.creator = binary.BigEndian.Uint32(data[52:56])
 		copy(cf.dates[:], data[12:32])
 		cf.dataFork = parseForkData(data[88 : 88+forkDataLen])
 		if len(data) >= 168+forkDataLen {

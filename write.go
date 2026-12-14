@@ -256,6 +256,9 @@ func (v *Volume) WriteFile(p string, data []byte, perm os.FileMode) error {
 		if rec.file == nil {
 			return fmt.Errorf("%w: %q is a directory", ErrExists, name)
 		}
+		if err := unsupportedFile(rec.file); err != nil {
+			return err
+		}
 		old = rec.file
 	}
 	mode := uint16(sIFREG) | uint16(perm.Perm())
@@ -490,6 +493,9 @@ func (v *Volume) DeleteFile(p string) error {
 	if rec.file == nil {
 		return fmt.Errorf("%w: %q", ErrNotRegular, name)
 	}
+	if err := unsupportedFile(rec.file); err != nil {
+		return err
+	}
 	t, err := v.begin()
 	if err != nil {
 		return err
@@ -719,6 +725,9 @@ func (v *Volume) Truncate(p string, newSize int64) error {
 	}
 	if rec.file == nil {
 		return fmt.Errorf("%w: %q", ErrNotRegular, name)
+	}
+	if err := unsupportedFile(rec.file); err != nil {
+		return err
 	}
 	// newSize is the caller's number: refuse what the volume cannot hold BEFORE
 	// allocating a buffer of that size (Truncate(p, 1<<40) was a memory bomb).

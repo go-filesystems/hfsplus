@@ -16,8 +16,8 @@ var _ filesystem.Opener = (*Volume)(nil)
 
 // OpenFile opens the regular file at path for positional reads of its data
 // fork. Nothing of the file is read here: each ReadAt reads only the extents of
-// its own window (fork.readAt). A compressed file is ErrUnsupported, as in
-// ReadFile.
+// its own window (fork.readAt). A compressed file or a hard link is
+// ErrUnsupported, as in ReadFile.
 func (v *Volume) OpenFile(path string) (filesystem.File, error) {
 	r, err := v.lookupPath(path)
 	if err != nil {
@@ -26,8 +26,8 @@ func (v *Volume) OpenFile(path string) (filesystem.File, error) {
 	if r.rec.file == nil {
 		return nil, fmt.Errorf("%w: %s", ErrNotRegular, path)
 	}
-	if isCompressed(r.rec.file.flags) {
-		return nil, fmt.Errorf("%w: compressed fork", ErrUnsupported)
+	if err := unsupportedFile(r.rec.file); err != nil {
+		return nil, err
 	}
 	f, err := v.dataForkFor(r.rec.file)
 	if err != nil {

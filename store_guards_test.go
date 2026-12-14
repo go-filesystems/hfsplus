@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"testing"
 	"time"
@@ -340,10 +341,11 @@ func TestFlushReadFaults(t *testing.T) {
 	}
 }
 
-// ReadFile and OpenFile refuse a compressed file (flag 0x0020 in its catalog
-// record) instead of serving the bytes of its data fork.
-func TestCompressedFileIsRefused(t *testing.T) {
-	v := openMem(t, 4<<20, FormatConfig{Label: "COMPR"})
+// patchedFileImage formats a volume holding /zz.txt = "hello", lets patch edit
+// the bytes of that file's catalog record, and opens the result writable.
+func patchedFileImage(t *testing.T, patch func(rec []byte)) *Volume {
+	t.Helper()
+	v := openMem(t, 4<<20, FormatConfig{Label: "PATCH"})
 	if err := v.WriteFile("/zz.txt", []byte("hello"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -351,14 +353,94 @@ func TestCompressedFileIsRefused(t *testing.T) {
 	if err := v.Close(); err != nil {
 		t.Fatal(err)
 	}
+	rec := fileRecordOffset(t, img, "zz.txt")
+	patch(img[rec:])
+	rw, err := OpenWritableAt(&memStore{buf: img}, int64(len(img)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rw
+}
+
+// The record kinds whose data fork is not their content are refused by every
+// path that would read or replace that fork, and nothing else is.
+func TestCompressedAndHardLinkFilesAreRefused(t *testing.T) {
+	cases := []struct {
+		name  string
+		patch func(rec []byte)
+		want  error
+	}{
+		{"compressed", func(r []byte) { r[41] |= ufCompressed }, ErrUnsupported},
+		{"file hard link", func(r []byte) {
+			binary.BigEndian.PutUint32(r[48:], hardLinkFileType)
+			binary.BigEndian.PutUint32(r[52:], hfsPlusCreator)
+		}, ErrUnsupported},
+		{"directory hard link", func(r []byte) {
+			binary.BigEndian.PutUint16(r[2:], binary.BigEndian.Uint16(r[2:])|hasLinkChain)
+			binary.BigEndian.PutUint32(r[48:], dirLinkFileType)
+			binary.BigEndian.PutUint32(r[52:], dirLinkCreator)
+		}, ErrUnsupported},
+		// A Finder folder alias carries 'fdrp'/'MACS' too, but no link chain:
+		// it is a regular file and stays readable, writable and deletable.
+		{"folder alias", func(r []byte) {
+			binary.BigEndian.PutUint32(r[48:], dirLinkFileType)
+			binary.BigEndian.PutUint32(r[52:], dirLinkCreator)
+		}, nil},
+		// Issue #86: 0x0020 in the record's flags is kHFSHasLinkChainMask, which
+		// says nothing about the content; such a file reads and writes normally.
+		{"link-chain flag only", func(r []byte) {
+			binary.BigEndian.PutUint16(r[2:], binary.BigEndian.Uint16(r[2:])|0x0020)
+		}, nil},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ops := []struct {
+				op string
+				do func(v *Volume) error
+			}{
+				{"ReadFile", func(v *Volume) error {
+					b, err := v.ReadFile("/zz.txt")
+					if err == nil && string(b) != "hello" {
+						return fmt.Errorf("read %q", b)
+					}
+					return err
+				}},
+				{"OpenFile", func(v *Volume) error {
+					f, err := v.OpenFile("/zz.txt")
+					if err == nil {
+						f.Close()
+					}
+					return err
+				}},
+				{"WriteFile", func(v *Volume) error { return v.WriteFile("/zz.txt", []byte("new"), 0o644) }},
+				{"Truncate", func(v *Volume) error { return v.Truncate("/zz.txt", 2) }},
+				{"DeleteFile", func(v *Volume) error { return v.DeleteFile("/zz.txt") }},
+			}
+			for _, o := range ops {
+				v := patchedFileImage(t, c.patch)
+				err := o.do(v)
+				if c.want == nil && err != nil {
+					t.Errorf("%s: %v, want success", o.op, err)
+				}
+				if c.want != nil && !errors.Is(err, c.want) {
+					t.Errorf("%s: %v, want %v", o.op, err, c.want)
+				}
+			}
+		})
+	}
+}
+
+// fileRecordOffset returns the offset in img of the catalog file record of the
+// root-level file name.
+func fileRecordOffset(t *testing.T, img []byte, name string) int {
+	t.Helper()
 	// The catalog key is keyLength(2) parentID(4) nameLength(2) name(UTF-16BE); the
 	// record follows it: recordType(2) flags(2) ...
-	var name []byte
-	for _, u := range utf16.Encode([]rune("zz.txt")) {
-		name = binary.BigEndian.AppendUint16(name, u)
+	u16 := utf16.Encode([]rune(name))
+	pat := binary.BigEndian.AppendUint16(nil, uint16(len(u16)))
+	for _, u := range u16 {
+		pat = binary.BigEndian.AppendUint16(pat, u)
 	}
-	pat := binary.BigEndian.AppendUint16(nil, 6)
-	pat = append(pat, name...)
 	i := bytes.Index(img, pat)
 	if i < 8 {
 		t.Fatal("the file's catalog key is not in the image")
@@ -371,15 +453,7 @@ func TestCompressedFileIsRefused(t *testing.T) {
 	if binary.BigEndian.Uint16(img[rec:]) != recordFile {
 		t.Fatalf("record type %d at %d, want a file record", binary.BigEndian.Uint16(img[rec:]), rec)
 	}
-	binary.BigEndian.PutUint16(img[rec+2:], binary.BigEndian.Uint16(img[rec+2:])|kFileFlagCompressed)
-
-	ro, err := Open(bytesReaderAt(img), int64(len(img)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := ro.ReadFile("/zz.txt"); !errors.Is(err, ErrUnsupported) {
-		t.Errorf("ReadFile of a compressed file: %v, want ErrUnsupported", err)
-	}
+	return rec
 }
 
 // reopen returns the error of the header read it starts with, and does not go on to
