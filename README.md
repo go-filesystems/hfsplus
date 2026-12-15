@@ -480,13 +480,14 @@ The Linux lanes (native amd64/arm64, QEMU riscv64/loong64/ppc64le/s390x, 386)
 cannot run the `*_darwin_test.go` suites. The `macos darwin suites` lane of
 `.github/workflows/ci.yml` runs them on a GitHub-hosted `macos-latest` runner
 (`go test -json -run TestDarwin ./...`) against the runner's own `hdiutil` and
-`fsck_hfs`. Seven of the eight kernel journal-replay oracles run with
-`HFSPLUS_JOURNAL_ORACLE=1`, each in its own process. The eighth,
-`TestDarwinJournalWriterDataKernelReplay`, is killed on the hosted runner and
-stays gated until [#101](https://github.com/go-filesystems/hfsplus/issues/101)
+`fsck_hfs`. Six of the eight kernel journal-replay oracles run with
+`HFSPLUS_JOURNAL_ORACLE=1`, each in its own process. The other two,
+`TestDarwinJournalWriterDataKernelReplay` and
+`TestDarwinJournalWriterBatchKernelReplay`, are killed on the hosted runner and
+stay gated until [#101](https://github.com/go-filesystems/hfsplus/issues/101)
 is fixed. `internal/darwingate` judges the JSON: every `TestDarwin*` test must
 pass, a required oracle that never ran (or started and never finished) is red,
-and the only skips it accepts are that test, `TestDarwinWriteLatencyVsMacOS`
+and the only skips it accepts are those two, `TestDarwinWriteLatencyVsMacOS`
 (`HFSPLUS_MEASURE`, wants a quiet machine) and
 `TestDarwinMountOfCrashedJournaled` (`HFSPLUS_MOUNT_EXPERIMENT`, an experiment).
 The job has a 50-minute timeout, and the workflow cancels a superseded
