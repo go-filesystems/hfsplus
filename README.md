@@ -84,6 +84,18 @@ opening costs a few KiB whatever the image size, and the 64 GiB in-memory ceilin
   the alternate and the primary header are written back to back with no fsync between them, and the
   B-tree sectors are edited in place, so a crash is repaired by `fsck_hfs`, not by the driver (there is
   no journal).
+  **What is asserted for a write fault** (go-filesystems/hfsplus#87): a failed write or fsync may leave
+  the catalog or bitmap torn (a node that no longer parses, e.g. `ErrCorrupt` "node 1 record 2 bounds"),
+  because those sectors are overwritten in place; it never leaves the unmounted bit SET over a torn
+  volume. The bit is cleared and fsynced before the first B-tree or bitmap sector moves, a failed commit
+  latches the volume (`ErrVolumeFailed`), so a later mutation, `Sync` or `Close` writes nothing and never
+  puts the bit back, and a volume that was dirty at open already has it clear. Per TN1150 ("Volume
+  Attributes") a mount that finds the bit clear must check the volume before using it. Checked by
+  `TestTornCatalogNeverCarriesTheCleanBit` (a write fault at every write of a mutation, a second
+  mutation and `Close`, at `DurabilityStrict`, `Mounted` and `Lazy`: 920 faulted runs, 129 torn, 0 with
+  the bit set) and by `TestPutFileFaultSweep`, which fails on any torn outcome whose bit is set. Not
+  guaranteed: that the catalog is intact after a write fault, or that the alternate header agrees with
+  the primary.
 - **Durability levels** (`SetDurability`, `Batch`; hfsplus#35). Barriers are `File.Sync`, which on darwin
   is `fcntl(F_FULLFSYNC)` (Go's `internal/poll/fd_fsync_darwin.go`, `Fsync`, line 22); `man 2 fsync` says
   plain fsync(2) leaves the drive free to reorder, `man 2 fcntl` says F_FULLFSYNC "acts as a barrier",
