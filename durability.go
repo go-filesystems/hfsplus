@@ -153,15 +153,12 @@ func (v *Volume) Batch(fn func() error) error {
 // (Lazy). Headers are written with the clean marks off; settle puts them back.
 func (v *Volume) flushHeld(meta, hdrP, hdrA []writeRun, old []byte, journaled bool) error {
 	pOff, aOff := int64(volumeHeaderOffset), v.altOff
-	if !v.held && (v.cleanOnDisk || journaled) {
-		v.restoreUnmounted, v.restoreJournaled = v.cleanOnDisk, journaled
-		old[vhAttributes+2] &^= kHFSVolumeUnmountedBit >> 8
-		old[vhAttributes+2] &^= kHFSVolumeJournaledBit >> 8
-		v.touched = true
-		if err := v.putAt(old, pOff); err != nil {
+	if !v.held && (v.cleanOnDisk || v.altCleanOnDisk || journaled) {
+		v.restoreUnmounted, v.restoreAltUnmounted, v.restoreJournaled = v.cleanOnDisk, v.altCleanOnDisk, journaled
+		if err := v.markDirty(old); err != nil {
 			return err
 		}
-		// The dirty mark (and the data written so far) before any sector moves.
+		// The dirty mark (both headers) (and the data written so far) before any sector moves.
 		if err := v.fsync(); err != nil {
 			return err
 		}
@@ -235,12 +232,16 @@ func (v *Volume) settle() error {
 	if !v.held || v.failed != nil {
 		return nil
 	}
-	for _, off := range []int64{v.altOff, volumeHeaderOffset} {
+	for _, h := range []struct {
+		off   int64
+		clean bool
+	}{{v.altOff, v.restoreAltUnmounted}, {volumeHeaderOffset, v.restoreUnmounted}} {
+		off := h.off
 		b := make([]byte, 512)
 		if _, err := v.readUnder(b, off); err != nil {
 			return err
 		}
-		if v.restoreUnmounted {
+		if h.clean {
 			b[vhAttributes+2] |= kHFSVolumeUnmountedBit >> 8
 		}
 		if v.restoreJournaled {

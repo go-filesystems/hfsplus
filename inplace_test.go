@@ -175,6 +175,12 @@ func TestInPlaceWriteOrder(t *testing.T) {
 		t.Errorf("write [%d,+%d) is not the primary header with the unmounted bit cleared", w.off, len(w.data))
 	}
 	n := len(c.writes)
+	// The dirty mark clears the bit in the alternate header right after the
+	// primary (#97 review).
+	if w := c.writes[k+1]; w.off != size-1024 || len(w.data) != 512 ||
+		binary.BigEndian.Uint32(w.data[4:8])&kHFSVolumeUnmountedBit != 0 {
+		t.Errorf("write [%d,+%d) is not the alternate header with the unmounted bit cleared", w.off, len(w.data))
+	}
 	if w := c.writes[n-1]; w.off != volumeHeaderOffset || len(w.data) != 512 ||
 		binary.BigEndian.Uint32(w.data[4:8])&kHFSVolumeUnmountedBit == 0 {
 		t.Errorf("last write [%d,+%d) is not the primary header with the bit set", w.off, len(w.data))
@@ -182,7 +188,7 @@ func TestInPlaceWriteOrder(t *testing.T) {
 	if w := c.writes[n-2]; w.off != size-1024 || len(w.data) != 512 {
 		t.Errorf("last but one write [%d,+%d) is not the alternate header", w.off, len(w.data))
 	}
-	for _, w := range c.writes[k+1 : n-2] {
+	for _, w := range c.writes[k+2 : n-2] {
 		if w.off == volumeHeaderOffset || w.off == size-1024 {
 			t.Errorf("a header written before the B-tree and bitmap sectors: %d", w.off)
 		}

@@ -91,6 +91,9 @@ type Volume struct {
 	durability                         Durability
 	held, unsynced                     bool
 	restoreUnmounted, restoreJournaled bool
+	// altCleanOnDisk and restoreAltUnmounted are cleanOnDisk and restoreUnmounted
+	// for the alternate header, which can disagree with the primary.
+	altCleanOnDisk, restoreAltUnmounted bool
 	// failed is the error of the write or fsync that failed; every later mutation
 	// is refused with ErrVolumeFailed (see there).
 	failed error
@@ -315,6 +318,14 @@ func (v *Volume) enableWrites(under io.ReaderAt, size int64, cache bool) error {
 	v.size = size
 	v.rs = overlayReader{v}
 	v.cleanOnDisk = v.vh.Attributes&kHFSVolumeUnmountedBit != 0
+	// The alternate header can say clean while the primary does not (a crash between
+	// the two dirty-mark writes, or an OS that does not rewrite it): a commit must
+	// then still mark it dirty, and give it back as it found it.
+	var altAttr [4]byte
+	if _, err := under.ReadAt(altAttr[:], v.altOff+vhAttributes); err != nil {
+		return fmt.Errorf("%w: read the alternate header: %v", ErrVolumeSize, err)
+	}
+	v.altCleanOnDisk = binary.BigEndian.Uint32(altAttr[:])&kHFSVolumeUnmountedBit != 0
 	if cache {
 		v.cacheOn = true
 		v.rcache = make(map[int64][]byte)

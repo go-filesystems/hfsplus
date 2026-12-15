@@ -415,26 +415,24 @@ func (v *Volume) flush() error {
 	if v.jw == nil && v.durability != DurabilityStrict {
 		return v.flushHeld(meta, hdrP, hdrA, old, journaled)
 	}
-	if v.cleanOnDisk || journaled {
+	if v.cleanOnDisk || v.altCleanOnDisk || journaled {
 		// The headers are rewritten whole, whatever changed: the final ones carry
-		// the unmounted bit (if the volume had it) and the journaled bit (if it had
+		// the unmounted bit (if that header had it) and the journaled bit (if it had
 		// that), which the bracket write below takes away.
 		for _, h := range []struct {
-			off int64
-			buf []byte
-			dst *[]writeRun
-		}{{pOff, bufP, &hdrP}, {aOff, bufA, &hdrA}} {
+			off   int64
+			buf   []byte
+			dst   *[]writeRun
+			clean bool
+		}{{pOff, bufP, &hdrP, v.cleanOnDisk}, {aOff, bufA, &hdrA, v.altCleanOnDisk}} {
 			b := h.buf
-			if v.cleanOnDisk {
+			if h.clean {
 				b[vhAttributes+2] |= kHFSVolumeUnmountedBit >> 8
 			}
 			*h.dst = []writeRun{{off: h.off, data: b}}
 		}
 		// Make the crash visible before anything the old header references moves.
-		old[vhAttributes+2] &^= kHFSVolumeUnmountedBit >> 8
-		old[vhAttributes+2] &^= kHFSVolumeJournaledBit >> 8
-		v.touched = true
-		if err := v.putAt(old, pOff); err != nil {
+		if err := v.markDirty(old); err != nil {
 			return err
 		}
 		v.dataDirty = true // fsync below covers it
@@ -467,6 +465,31 @@ func (v *Volume) flush() error {
 		}
 	}
 	v.commitDone()
+	return nil
+}
+
+// markDirty clears the unmounted and journaled bits of both volume headers on the
+// medium, the primary from old (its current bytes) and the alternate from what is
+// read at its offset, before anything their records reference moves. The caller
+// fsyncs. The alternate is the copy the OS falls back on when the primary is
+// unusable, so a copy still saying "cleanly unmounted" would let a mount after a
+// torn commit skip the check TN1150 requires (go-filesystems/hfsplus#97 review).
+// The cost is one more 512-byte write, under the fsync the caller already takes.
+func (v *Volume) markDirty(old []byte) error {
+	alt := make([]byte, 512)
+	if _, err := v.readUnder(alt, v.altOff); err != nil && err != io.EOF {
+		return err
+	}
+	v.touched = true
+	for _, h := range []struct {
+		off int64
+		buf []byte
+	}{{volumeHeaderOffset, old}, {v.altOff, alt}} {
+		h.buf[vhAttributes+2] &^= (kHFSVolumeUnmountedBit | kHFSVolumeJournaledBit) >> 8
+		if err := v.putAt(h.buf, h.off); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
