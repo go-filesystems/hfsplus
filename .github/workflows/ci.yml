@@ -272,7 +272,9 @@ jobs:
         # without the variable) until #101 is fixed.
         # HFSPLUS_MEASURE (a timing test that wants a quiet machine) and
         # HFSPLUS_MOUNT_EXPERIMENT (an experiment) stay off too; with the
-        # Data oracle these are the only skips the gate accepts.
+        # Data and Batch oracles (#101) these are the only four skips the
+        # gate accepts. The ten other TestDarwin* tests are required by name
+        # below, so renaming or deleting one turns the lane red.
         run: |
           # go test's own verdict is judged by the gate (a failed package,
           # a build error and a skip are all read from the JSON).
@@ -288,6 +290,16 @@ jobs:
             -allow-skip TestDarwinMountOfCrashedJournaled=HFSPLUS_MOUNT_EXPERIMENT \
             -allow-skip TestDarwinJournalWriterDataKernelReplay=go-filesystems/hfsplus#101 \
             -allow-skip TestDarwinJournalWriterBatchKernelReplay=go-filesystems/hfsplus#101 \
+            -require TestDarwinCatalogGrowthFsck \
+            -require TestDarwinChtimes \
+            -require TestDarwinChurnFsck \
+            -require TestDarwinCrashImagesFsck \
+            -require TestDarwinFragmentedForkFsck \
+            -require TestDarwinMkfsFsckClean \
+            -require TestDarwinMountPointsAreNotShared \
+            -require TestDarwinWriteIntoAppleImage \
+            -require TestDarwinWriteIntoJournaledImage \
+            -require TestDarwinWriteRoundTrip \
             -require TestDarwinJournalWriterKernelReplay \
             -require TestDarwinJournalWriterFullKernelReplay \
             -require TestDarwinJournalWriterMountedKernelReplay \
@@ -332,7 +344,7 @@ jobs:
       - name: govulncheck
         working-directory: go-filesystems/hfsplus
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@latest
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           govulncheck ./...
 
   # 32-bit: int is 32 bits wide, so a subtraction converted to int (a sort

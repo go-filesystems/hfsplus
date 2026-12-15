@@ -4,7 +4,11 @@
 // named with -allow-skip NAME=REASON (its env-var gate). A test named with
 // -require must appear, so a renamed or deleted test turns the lane red; so
 // does a failed package (build failure, panic), an unnamed skip, and an input
-// with no TestDarwin test at all. It prints one line per test so the job log
+// with no TestDarwin test at all. Any test, required or not, that started
+// ("run") and never reached pass, fail or skip is red (the process was
+// killed). A name seen twice keeps its worst outcome, so a later pass cannot
+// hide an earlier fail. A skipped subtest of a TestDarwin test is red unless
+// its full name (TestDarwinX/sub) is allow-listed. It prints one line per test so the job log
 // shows what passed and what skipped.
 //
 // Standard flag package, not cobra: this is a CI helper inside a library
@@ -36,6 +40,9 @@ type result struct {
 	elapsed float64
 }
 
+// rank orders outcomes so that the worst of repeated results is kept.
+var rank = map[string]int{"pass": 0, "skip": 1, "fail": 2}
+
 type multi []string
 
 func (m *multi) String() string     { return strings.Join(*m, ",") }
@@ -66,7 +73,8 @@ func run(args []string, in io.Reader, out, errw io.Writer) int {
 
 	results := map[string]result{}
 	failedPkgs := map[string]bool{}
-	started := map[string]bool{}
+	started := map[string]int{}
+	finished := map[string]int{}
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 1<<20), 16<<20)
 	for sc.Scan() {
@@ -81,8 +89,8 @@ func run(args []string, in io.Reader, out, errw io.Writer) int {
 		}
 		switch ev.Action {
 		case "run":
-			if ev.Test != "" && !strings.Contains(ev.Test, "/") {
-				started[ev.Test] = true
+			if ev.Test != "" {
+				started[ev.Test]++
 			}
 			continue
 		case "pass", "fail", "skip":
@@ -95,7 +103,20 @@ func run(args []string, in io.Reader, out, errw io.Writer) int {
 			}
 			continue
 		}
-		if strings.Contains(ev.Test, "/") || !strings.HasPrefix(ev.Test, prefix) {
+		finished[ev.Test]++
+		if !strings.HasPrefix(ev.Test, prefix) {
+			continue
+		}
+		// A subtest of a TestDarwin* test is judged only when it skips or
+		// fails: a passing subtest adds nothing to the parent's verdict, but a
+		// skip inside a passing parent would otherwise go unseen.
+		if strings.Contains(ev.Test, "/") && ev.Action == "pass" {
+			continue
+		}
+		// The same name twice (go test -count=2, or two invocations appended
+		// to one file) keeps the worst outcome: a later pass must not hide an
+		// earlier fail.
+		if old, ok := results[ev.Test]; ok && rank[old.action] > rank[ev.Action] {
 			continue
 		}
 		results[ev.Test] = result{ev.Action, ev.Elapsed}
@@ -126,18 +147,27 @@ func run(args []string, in io.Reader, out, errw io.Writer) int {
 			fmt.Fprintf(out, "BAD   %-60s %7.2fs  %s (not allowed)\n", n, r.elapsed, r.action)
 		}
 	}
+	// Any test, required or not, that emitted "run" and never a terminal
+	// action was cut short (the process was killed).
+	hung := make([]string, 0)
+	for n, runs := range started {
+		if finished[n] < runs {
+			hung = append(hung, n)
+		}
+	}
+	sort.Strings(hung)
+	for _, n := range hung {
+		bad++
+		fmt.Fprintf(out, "BAD   %s: started but never finished (process killed?)\n", n)
+	}
 	for _, n := range require {
-		if _, ok := results[n]; !ok {
+		if finished[n] == 0 && started[n] == 0 {
 			bad++
-			if started[n] {
-				fmt.Fprintf(out, "BAD   %s: started but never finished (process killed?)\n", n)
-				continue
-			}
 			fmt.Fprintf(out, "BAD   %s: required test never ran\n", n)
 		}
 	}
 	for n := range allowed {
-		if _, ok := results[n]; !ok {
+		if finished[n] == 0 {
 			bad++
 			fmt.Fprintf(out, "BAD   %s: allow-listed test never ran (renamed or removed?)\n", n)
 		}

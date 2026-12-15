@@ -41,6 +41,59 @@ func TestKilledTestIsNamedAsStarted(t *testing.T) {
 	}
 }
 
+// The reviewer's input: B starts and is never heard of again (the process was
+// killed), the run of R passes, and there is no package-level fail event.
+func TestUnrequiredStartedTestWithoutOutcomeIsRed(t *testing.T) {
+	in := ev("run", "p", "A") + ev("pass", "p", "A") + ev("run", "p", "B") +
+		ev("run", "p", "R") + ev("pass", "p", "R")
+	code, out := gate(t, in, "-require", "R")
+	if code == 0 || !strings.Contains(out, "B: started but never finished") {
+		t.Fatalf("code %d: %s", code, out)
+	}
+}
+
+func TestRepeatedRunKilledTheSecondTimeIsRed(t *testing.T) {
+	in := ev("run", "p", "TestDarwinA") + ev("pass", "p", "TestDarwinA") + ev("run", "p", "TestDarwinA")
+	if code, out := gate(t, in); code != 1 || !strings.Contains(out, "TestDarwinA: started but never finished") {
+		t.Fatalf("code %d: %s", code, out)
+	}
+}
+
+func TestLaterPassDoesNotHideEarlierFail(t *testing.T) {
+	in := ev("fail", "p", "TestDarwinA") + ev("pass", "p", "TestDarwinA")
+	if code, out := gate(t, in); code != 1 || !strings.Contains(out, "BAD   TestDarwinA") {
+		t.Fatalf("fail then pass: code %d: %s", code, out)
+	}
+	in = ev("pass", "p", "TestDarwinA") + ev("fail", "p", "TestDarwinA")
+	if code, out := gate(t, in); code != 1 || !strings.Contains(out, "BAD   TestDarwinA") {
+		t.Fatalf("pass then fail: code %d: %s", code, out)
+	}
+	in = ev("skip", "p", "TestDarwinA") + ev("pass", "p", "TestDarwinA")
+	if code, out := gate(t, in); code != 1 || !strings.Contains(out, "skip (not allowed)") {
+		t.Fatalf("skip then pass: code %d: %s", code, out)
+	}
+}
+
+func TestSubtestSkipIsRedUnlessAllowedByFullName(t *testing.T) {
+	in := ev("pass", "p", "TestDarwinA") + ev("skip", "p", "TestDarwinA/sub") + ev("pass", "p", "")
+	if code, out := gate(t, in); code != 1 || !strings.Contains(out, "BAD   TestDarwinA/sub") {
+		t.Fatalf("unnamed: code %d: %s", code, out)
+	}
+	code, out := gate(t, in, "-allow-skip", "TestDarwinA/sub=needs a device")
+	if code != 0 || !strings.Contains(out, "allowed: needs a device") || !strings.Contains(out, "1 passed, 1 allowed skips") {
+		t.Fatalf("allowed: code %d: %s", code, out)
+	}
+	// Allowing the parent does not allow the subtest.
+	if code, _ := gate(t, in, "-allow-skip", "TestDarwinA=x"); code != 1 {
+		t.Fatalf("parent allow: code %d", code)
+	}
+	// A subtest that passes is not listed and not counted.
+	ok := ev("pass", "p", "TestDarwinA") + ev("pass", "p", "TestDarwinA/sub")
+	if code, out := gate(t, ok); code != 0 || !strings.Contains(out, "1 passed, 0 allowed skips") {
+		t.Fatalf("passing subtest: code %d: %s", code, out)
+	}
+}
+
 func TestAllPassIsGreen(t *testing.T) {
 	in := ev("pass", "p", "TestDarwinA") + ev("pass", "p", "TestDarwinA/sub") + ev("pass", "p", "")
 	code, out := gate(t, in, "-require", "TestDarwinA")
