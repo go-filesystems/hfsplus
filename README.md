@@ -491,12 +491,14 @@ cannot run the `*_darwin_test.go` suites. The `macos darwin suites` lane of
 `TestDarwinJournalWriterBatchKernelReplay`, are killed on the hosted runner and
 stay gated until [#101](https://github.com/go-filesystems/hfsplus/issues/101)
 is fixed. `internal/darwingate` judges the JSON: every `TestDarwin*` test must
-pass, a required oracle that never ran (or started and never finished) is red,
-and the only skips it accepts are those two, `TestDarwinWriteLatencyVsMacOS`
+pass, any test that started and never finished is red, a required test (the
+six running oracles and the ten other `TestDarwin*` tests) that never ran is
+red, a repeated name keeps its worst outcome, a skipped subtest is red unless
+allow-listed by full name, and the only skips it accepts are those two, `TestDarwinWriteLatencyVsMacOS`
 (`HFSPLUS_MEASURE`, wants a quiet machine) and
 `TestDarwinMountOfCrashedJournaled` (`HFSPLUS_MOUNT_EXPERIMENT`, an experiment).
 The job has a 50-minute timeout, and the workflow cancels a superseded
-pull-request run. A `govulncheck` job runs on Linux.
+pull-request run. A `govulncheck` job (pinned to v1.11.0) runs on Linux.
 
 ## Untrusted images
 
