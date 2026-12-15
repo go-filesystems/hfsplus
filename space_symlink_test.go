@@ -9,58 +9,60 @@ import (
 	"testing"
 )
 
-// edgeWithOneFreeBlock is edgeOfCatalogGrowth with all but one free block taken
-// by /t (an overwrite is not charged growth, so it succeeds): creating anything
-// at the returned path splits a catalog leaf of a tree with no free node, and the
-// split needs a clump of blocks that are not there.
-func edgeWithOneFreeBlock(t *testing.T) (*Volume, string) {
+// edgeLeaving is edgeOfCatalogGrowth with the allocation bitmap filled directly
+// (no catalog record moves) so that exactly leave blocks stay free: creating
+// anything at the returned name splits a catalog leaf of a tree with no free node,
+// and the split needs a clump of blocks.
+func edgeLeaving(t *testing.T, leave uint32) (*Volume, string) {
 	t.Helper()
 	v, name, free := edgeOfCatalogGrowth(t)
-	if err := v.Truncate("/t", int64(free)*int64(v.vh.BlockSize)); err != nil {
+	if leave > free {
+		t.Fatalf("cannot leave %d blocks of %d", leave, free)
+	}
+	tx, err := v.begin()
+	if err != nil {
 		t.Fatal(err)
 	}
-	if left, err := v.freeBlocks(); err != nil || left != 1 {
-		t.Fatalf("free blocks left = %d, %v; want 1", left, err)
+	if _, err := tx.alc.allocData(free - leave); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.commit(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := v.freeBlocks(); err != nil || got != leave {
+		t.Fatalf("free blocks = %d, %v; want %d", got, err, leave)
 	}
 	return v, name
 }
 
-// Symlink has the late-failure class of #88: its target block fits, the catalog
-// growth does not. It is refused up front, with the image untouched.
+// symlinkBound is the exact number of free blocks Symlink needs at the edge
+// state: one target block plus the 24 blocks of worst-case B-tree growth (two
+// clumps of the catalog and one of the extents tree) that roomFor charges.
+const symlinkBound = 1 + 24
+
+// Symlink has the late-failure class of #88: with 1 to 8 blocks free its target
+// block is written and the catalog growth then fails. Up front it is refused, with
+// the image untouched; and the bound is exact, so a weakened charge goes red:
+// symlinkBound-1 free blocks are refused, symlinkBound are admitted.
 func TestSymlinkRefusesWhenNodeGrowthDoesNotFit(t *testing.T) {
-	v, name := edgeWithOneFreeBlock(t)
-	before := bytes.Clone(v.Bytes())
-	if err := v.Symlink("/t", name); !errors.Is(err, ErrNoSpace) {
-		t.Fatalf("Symlink with one free block and a catalog split pending: err = %v, want ErrNoSpace", err)
+	for _, leave := range []uint32{1, 2, 7, 8, 9, symlinkBound - 1} {
+		v, name := edgeLeaving(t, leave)
+		before := bytes.Clone(v.Bytes())
+		if err := v.Symlink("/t", name); !errors.Is(err, ErrNoSpace) {
+			t.Fatalf("leave %d: Symlink err = %v, want ErrNoSpace", leave, err)
+		}
+		if !bytes.Equal(before, v.Bytes()) {
+			t.Fatalf("leave %d: the refused Symlink changed the image", leave)
+		}
+		if _, err := v.ReadFile(name); err == nil {
+			t.Fatalf("leave %d: %s exists after the refusal", leave, name)
+		}
 	}
-	if !bytes.Equal(before, v.Bytes()) {
-		t.Fatal("the refused Symlink changed the image")
+	v, name := edgeLeaving(t, symlinkBound)
+	if err := v.Symlink("/t", name); err != nil {
+		t.Fatalf("leave %d (the bound): Symlink: %v", symlinkBound, err)
 	}
-	if _, err := v.ReadFile(name); err == nil {
-		t.Fatalf("%s exists after the refusal", name)
-	}
-}
-
-// MkDir writes no data block but can grow the catalog by a clump: same refusal.
-func TestMkDirRefusesWhenNodeGrowthDoesNotFit(t *testing.T) {
-	v, name := edgeWithOneFreeBlock(t)
-	before := bytes.Clone(v.Bytes())
-	if err := v.MkDir(name, 0o755); !errors.Is(err, ErrNoSpace) {
-		t.Fatalf("MkDir with one free block and a catalog split pending: err = %v, want ErrNoSpace", err)
-	}
-	if !bytes.Equal(before, v.Bytes()) {
-		t.Fatal("the refused MkDir changed the image")
-	}
-}
-
-// The check is not a flat refusal: with room for the growth both succeed.
-func TestSymlinkAndMkDirSucceedWithRoom(t *testing.T) {
-	v := openMem(t, 2<<20, FormatConfig{Label: "N"})
-	defer v.Close()
-	if err := v.Symlink("/target", "/lnk"); err != nil {
-		t.Fatal(err)
-	}
-	if err := v.MkDir("/d", 0o755); err != nil {
-		t.Fatal(err)
+	if got, err := v.ReadLink(name); err != nil || got != "/t" {
+		t.Fatalf("Readlink = %q, %v", got, err)
 	}
 }

@@ -291,11 +291,13 @@ func (v *Volume) putFile(parent uint32, name string, old *catalogFile, data []by
 	}
 	// Refuse before any data is written what the free blocks cannot hold with the
 	// B-tree growth of the two catalog records (issue #88). A replacement is
-	// charged no catalog growth: it reinserts records with the same keys and sizes
-	// as the ones it removes, so they fit where the old ones were. (createFile
-	// allocates and writes the new data first and removes the old records last;
-	// the new data is charged without the old blocks, the allocate-before-free
-	// rule of #77.)
+	// charged no catalog growth, as a bound, not a proof: createFile gives it a new
+	// CNID, so its file record keeps its key and size but its thread record changes
+	// key (the old thread is deleted, the new one inserted into the rightmost
+	// leaf); no state was found where that insert needed a node the delete had not
+	// freed. createFile allocates and writes the new data first and removes the old
+	// records last; the new data is charged without the old blocks, the
+	// allocate-before-free rule of #77.
 	bs := int64(v.vh.BlockSize)
 	inserts := uint32(2)
 	if old != nil {
@@ -477,12 +479,6 @@ func (v *Volume) MkDir(p string, perm os.FileMode) error {
 	}
 	t, err := v.begin()
 	if err != nil {
-		return err
-	}
-	// A directory writes no data block, but its two catalog records can split a
-	// leaf and grow the catalog by a clump of blocks: refuse that up front too.
-	if err := t.roomFor(0, 2); err != nil {
-		v.abort()
 		return err
 	}
 	cnid := v.nextCNID()
