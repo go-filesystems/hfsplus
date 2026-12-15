@@ -22,6 +22,15 @@ func gate(t *testing.T, input string, args ...string) (int, string) {
 	return code, out.String() + errb.String()
 }
 
+func TestUnreadableInputIsExit2(t *testing.T) {
+	// A line longer than the scanner's 16 MiB cap is a read error, not a verdict.
+	in := ev("pass", "p", "TestDarwinA") + strings.Repeat("x", 17<<20) + "\n"
+	code, out := gate(t, in)
+	if code != 2 || !strings.Contains(out, "token too long") {
+		t.Fatalf("code %d: %.200s", code, out)
+	}
+}
+
 func TestAllPassIsGreen(t *testing.T) {
 	in := ev("pass", "p", "TestDarwinA") + ev("pass", "p", "TestDarwinA/sub") + ev("pass", "p", "")
 	code, out := gate(t, in, "-require", "TestDarwinA")
