@@ -474,6 +474,15 @@ read/write and compares the files and bytes macOS sees against what Go wrote.
 The cross-arch pure-Go round-trip (format → write → read) in `write_test.go`
 runs on every architecture, including big-endian s390x.
 
+### CI
+
+The Linux lanes (native amd64/arm64, QEMU riscv64/loong64/ppc64le/s390x, 386)
+cannot run the `*_darwin_test.go` suites. The `macos darwin suites` lane of
+`.github/workflows/ci.yml` runs them on a GitHub-hosted `macos-latest` runner
+(`go test -v -run TestDarwin ./...`) against the runner's own `hdiutil` and
+`fsck_hfs`, and fails if fewer than 10 `TestDarwin*` tests pass, so a lane that
+ran nothing cannot go green.
+
 ## Untrusted images
 
 An image is attacker-controlled input and every size in it is a claim. Each

@@ -217,6 +217,51 @@ jobs:
           done
           exit $rc
 
+  # macOS: the *_darwin_test.go suites (hdiutil images, fsck_hfs on images the
+  # driver wrote, kernel journal replay, crash images) are build-tagged darwin
+  # and never run on the Linux lanes, so a change that broke macOS
+  # interoperability could merge green (#91). Results are compared with macOS's
+  # own tools, so the hosted runner's speed does not matter. Runner label:
+  # https://docs.github.com/en/actions/using-github-hosted-runners/about-github-hosted-runners
+  macos:
+    name: macos darwin suites
+    runs-on: macos-latest
+    steps:
+      - name: Checkout hfsplus
+        uses: actions/checkout@v7
+        with:
+          path: go-filesystems/hfsplus
+
+      - name: Checkout interface (sibling replace target)
+        uses: actions/checkout@v7
+        with:
+          repository: go-filesystems/interface
+          path: go-filesystems/interface
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.5'
+          check-latest: true
+          cache: true
+          cache-dependency-path: go-filesystems/hfsplus/go.mod
+
+      - name: Test (darwin suites)
+        working-directory: go-filesystems/hfsplus
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -euo pipefail
+          # -v so the log names every test and its timing; a suite that
+          # returns "ok" in 0.1 s ran nothing, so require passing TestDarwin*.
+          go test -v -count=1 -timeout=40m -run 'TestDarwin' ./... | tee darwin.log
+          n=$(grep -c '^--- PASS: TestDarwin' darwin.log || true)
+          echo "TestDarwin tests passed: $n"
+          if [ "$n" -lt 10 ]; then
+            echo "::error::only $n TestDarwin tests passed; the suites did not run"
+            exit 1
+          fi
+
   # 32-bit: int is 32 bits wide, so a subtraction converted to int (a sort
   # comparator over byte offsets) wraps where 64-bit does not. An x86-64 runner
   # executes 386 binaries natively.
