@@ -250,6 +250,11 @@ jobs:
         working-directory: go-filesystems/hfsplus
         env:
           CGO_ENABLED: "0"
+          # Opt-in kernel-replay oracles (journal writer, replay vs kernel):
+          # without it 8 of the 20 TestDarwin tests skip.
+          # HFSPLUS_MEASURE and HFSPLUS_MOUNT_EXPERIMENT stay off (timing
+          # measurement on a quiet machine; an experiment, not a check).
+          HFSPLUS_JOURNAL_ORACLE: "1"
         run: |
           set -euo pipefail
           # -v so the log names every test and its timing; a suite that
