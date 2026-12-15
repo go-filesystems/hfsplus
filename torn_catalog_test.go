@@ -48,58 +48,66 @@ func TestTornCatalogNeverCarriesTheCleanBit(t *testing.T) {
 		d    Durability
 	}{{"strict", DurabilityStrict}, {"mounted", DurabilityMounted}, {"lazy", DurabilityLazy}}
 	torn, tornSet, runs := 0, 0, 0
-	for _, o := range ops {
-		for _, l := range levels {
-			open := func() (*Volume, *faultRW) {
-				rw := &faultRW{img: bytes.Clone(img)}
-				v, err := OpenWritableAt(rw, int64(len(img)))
-				if err != nil {
-					t.Fatal(err)
+	// Two starting states: both headers clean, and a primary that is already dirty
+	// over an alternate that still says clean (what an OS crash leaves, and what a
+	// fault between this driver's two dirty-mark writes leaves; the review of #100).
+	for _, dirtyP := range []bool{false, true} {
+		for _, o := range ops {
+			for _, l := range levels {
+				open := func() (*Volume, *faultRW) {
+					rw := &faultRW{img: bytes.Clone(img)}
+					if dirtyP {
+						rw.img[volumeHeaderOffset+vhAttributes+2] &^= kHFSVolumeUnmountedBit >> 8
+					}
+					v, err := OpenWritableAt(rw, int64(len(img)))
+					if err != nil {
+						t.Fatal(err)
+					}
+					v.cacheOn = false
+					if err := v.SetDurability(l.d); err != nil {
+						t.Fatal(err)
+					}
+					return v, rw
 				}
-				v.cacheOn = false
-				if err := v.SetDurability(l.d); err != nil {
-					t.Fatal(err)
+				unit := func(v *Volume) {
+					_ = o.op(v)
+					_ = v.WriteFile("/after", []byte("again"), 0o644)
+					_ = v.Close()
 				}
-				return v, rw
-			}
-			unit := func(v *Volume) {
-				_ = o.op(v)
-				_ = v.WriteFile("/after", []byte("again"), 0o644)
-				_ = v.Close()
-			}
-			v, rw := open()
-			unit(v)
-			writes := rw.writes.Load()
-			if writes < 3 {
-				t.Fatalf("%s/%s: the unit made %d writes; the sweep would be vacuous", o.name, l.name, writes)
-			}
-			for n := int64(1); n <= writes; n++ {
 				v, rw := open()
-				rw.failWrite = n
 				unit(v)
-				runs++
-				var bad error
-				if v2, err := Open(bytesReaderAt(rw.img), int64(len(rw.img))); err != nil {
-					bad = err
-				} else if _, _, _, err := walkVolume(v2); err != nil {
-					bad = err
+				writes := rw.writes.Load()
+				if writes < 3 {
+					t.Fatalf("%s/%s: the unit made %d writes; the sweep would be vacuous", o.name, l.name, writes)
 				}
-				if bad == nil {
-					continue
-				}
-				torn++
-				if diskSaysClean(rw.img) {
-					tornSet++
-					t.Errorf("%s/%s write %d: the volume is torn (%v) and the disk says cleanly unmounted", o.name, l.name, n, bad)
-				}
-				// The alternate header is the fallback copy: it must not
-				// claim a clean unmount either (#97 review).
-				if alt := rw.img[len(rw.img)-1024:]; alt[vhAttributes+2]&(kHFSVolumeUnmountedBit>>8) != 0 {
-					tornSet++
-					t.Errorf("%s/%s write %d: the volume is torn (%v) and the ALTERNATE header says cleanly unmounted", o.name, l.name, n, bad)
-				}
-				if !errors.Is(bad, ErrCorrupt) {
-					t.Errorf("%s/%s write %d: torn volume reports %v, want ErrCorrupt", o.name, l.name, n, bad)
+				for n := int64(1); n <= writes; n++ {
+					v, rw := open()
+					rw.failWrite = n
+					unit(v)
+					runs++
+					var bad error
+					if v2, err := Open(bytesReaderAt(rw.img), int64(len(rw.img))); err != nil {
+						bad = err
+					} else if _, _, _, err := walkVolume(v2); err != nil {
+						bad = err
+					}
+					if bad == nil {
+						continue
+					}
+					torn++
+					if diskSaysClean(rw.img) {
+						tornSet++
+						t.Errorf("%s/%s write %d: the volume is torn (%v) and the disk says cleanly unmounted", o.name, l.name, n, bad)
+					}
+					// The alternate header is the fallback copy: it must not
+					// claim a clean unmount either (#97 review).
+					if alt := rw.img[len(rw.img)-1024:]; alt[vhAttributes+2]&(kHFSVolumeUnmountedBit>>8) != 0 {
+						tornSet++
+						t.Errorf("%s/%s write %d: the volume is torn (%v) and the ALTERNATE header says cleanly unmounted", o.name, l.name, n, bad)
+					}
+					if !errors.Is(bad, ErrCorrupt) {
+						t.Errorf("%s/%s write %d: torn volume reports %v, want ErrCorrupt", o.name, l.name, n, bad)
+					}
 				}
 			}
 		}
@@ -107,6 +115,45 @@ func TestTornCatalogNeverCarriesTheCleanBit(t *testing.T) {
 	t.Logf("%d faulted runs: %d torn, of them %d with the unmounted bit set", runs, torn, tornSet)
 	if torn == 0 {
 		t.Error("no run tore the volume: the sweep no longer reaches the tear it guards")
+	}
+}
+
+// TestEachHeaderIsGivenBackAsFound: a commit marks both headers dirty and, once
+// the volume is settled, leaves each as it found it: a dirty primary stays dirty
+// (a volume that was not cleanly unmounted is not made clean by a write), and the
+// alternate that said clean says clean again.
+func TestEachHeaderIsGivenBackAsFound(t *testing.T) {
+	img, err := Mkfs(4<<20, FormatConfig{Label: "ASFOUND"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bit := func(b []byte, off int) bool { return b[off+vhAttributes+2]&(kHFSVolumeUnmountedBit>>8) != 0 }
+	for _, d := range []Durability{DurabilityStrict, DurabilityMounted, DurabilityLazy} {
+		for _, st := range []struct{ p, a bool }{{true, true}, {false, true}, {true, false}, {false, false}} {
+			rw := &faultRW{img: bytes.Clone(img)}
+			if !st.p {
+				rw.img[volumeHeaderOffset+vhAttributes+2] &^= kHFSVolumeUnmountedBit >> 8
+			}
+			if !st.a {
+				rw.img[len(rw.img)-1024+vhAttributes+2] &^= kHFSVolumeUnmountedBit >> 8
+			}
+			v, err := OpenWritableAt(rw, int64(len(img)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := v.SetDurability(d); err != nil {
+				t.Fatal(err)
+			}
+			if err := v.MkDir("/d", 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := v.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if p, a := bit(rw.img, volumeHeaderOffset), bit(rw.img, len(rw.img)-1024); p != st.p || a != st.a {
+				t.Errorf("%v: headers clean (primary, alternate) = (%v, %v) at open, (%v, %v) after the commit", d, st.p, st.a, p, a)
+			}
+		}
 	}
 }
 

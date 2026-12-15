@@ -88,13 +88,15 @@ opening costs a few KiB whatever the image size, and the 64 GiB in-memory ceilin
   the catalog or bitmap torn (a node that no longer parses, e.g. `ErrCorrupt` "node 1 record 2 bounds"),
   because those sectors are overwritten in place; it never leaves the unmounted bit SET over a torn
   volume. The bit is cleared in BOTH headers (primary and alternate, 512 bytes each, under the one fsync
-  the dirty mark already takes: one more sector write, no more fsync) and fsynced before the first B-tree
+  the dirty mark already takes: one more 512-byte read and one more 512-byte write, no more fsync; the
+  cost was not measured) whenever EITHER header says clean (a volume left with a dirty primary and a
+  clean alternate is marked too), each header is given back as found, and the bit is fsynced before the first B-tree
   or bitmap sector moves, a failed commit
   latches the volume (`ErrVolumeFailed`), so a later mutation, `Sync` or `Close` writes nothing and never
   puts the bit back, and a volume that was dirty at open already has it clear. Per TN1150 ("Volume
   Attributes") a mount that finds the bit clear must check the volume before using it. Checked by
   `TestTornCatalogNeverCarriesTheCleanBit` (a write fault at every write of a mutation, a second
-  mutation and `Close`, at `DurabilityStrict`, `Mounted` and `Lazy`: 920 faulted runs, 129 torn, 0 with
+  mutation and `Close`, at `DurabilityStrict`, `Mounted` and `Lazy`, from a clean volume and from one whose primary was dirty and alternate clean: 1910 faulted runs, 258 torn, 0 with
   the bit set, in either header) and by `TestPutFileFaultSweep`, which fails on any torn outcome whose
   bit is set. Not guaranteed: that the catalog is intact after a write fault, or that the alternate
   header otherwise agrees with the primary after a crash mid-commit.

@@ -415,17 +415,18 @@ func (v *Volume) flush() error {
 	if v.jw == nil && v.durability != DurabilityStrict {
 		return v.flushHeld(meta, hdrP, hdrA, old, journaled)
 	}
-	if v.cleanOnDisk || journaled {
+	if v.cleanOnDisk || v.altCleanOnDisk || journaled {
 		// The headers are rewritten whole, whatever changed: the final ones carry
-		// the unmounted bit (if the volume had it) and the journaled bit (if it had
+		// the unmounted bit (if that header had it) and the journaled bit (if it had
 		// that), which the bracket write below takes away.
 		for _, h := range []struct {
-			off int64
-			buf []byte
-			dst *[]writeRun
-		}{{pOff, bufP, &hdrP}, {aOff, bufA, &hdrA}} {
+			off   int64
+			buf   []byte
+			dst   *[]writeRun
+			clean bool
+		}{{pOff, bufP, &hdrP, v.cleanOnDisk}, {aOff, bufA, &hdrA, v.altCleanOnDisk}} {
 			b := h.buf
-			if v.cleanOnDisk {
+			if h.clean {
 				b[vhAttributes+2] |= kHFSVolumeUnmountedBit >> 8
 			}
 			*h.dst = []writeRun{{off: h.off, data: b}}

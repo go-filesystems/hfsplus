@@ -95,6 +95,7 @@ func (t *txn) commit() error {
 		if t.v.touched {
 			t.v.failed = err
 			t.v.cleanOnDisk = false
+			t.v.altCleanOnDisk = false
 		}
 		t.v.touched = false
 		t.v.discard()
