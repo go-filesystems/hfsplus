@@ -479,9 +479,15 @@ runs on every architecture, including big-endian s390x.
 The Linux lanes (native amd64/arm64, QEMU riscv64/loong64/ppc64le/s390x, 386)
 cannot run the `*_darwin_test.go` suites. The `macos darwin suites` lane of
 `.github/workflows/ci.yml` runs them on a GitHub-hosted `macos-latest` runner
-(`go test -v -run TestDarwin ./...`) against the runner's own `hdiutil` and
-`fsck_hfs`, and fails if fewer than 10 `TestDarwin*` tests pass, so a lane that
-ran nothing cannot go green.
+(`go test -json -run TestDarwin ./...`) against the runner's own `hdiutil` and
+`fsck_hfs`, with `HFSPLUS_JOURNAL_ORACLE=1` so the kernel journal-replay
+oracles run too. `internal/darwingate` judges the JSON: every `TestDarwin*`
+test must pass, a required oracle that never ran is red, and the only skips it
+accepts are the two named opt-ins that stay off on a shared runner,
+`TestDarwinWriteLatencyVsMacOS` (`HFSPLUS_MEASURE`, wants a quiet machine) and
+`TestDarwinMountOfCrashedJournaled` (`HFSPLUS_MOUNT_EXPERIMENT`, an experiment).
+The job has a 50-minute timeout, and the workflow cancels a superseded
+pull-request run. A `govulncheck` job runs on Linux.
 
 ## Untrusted images
 
