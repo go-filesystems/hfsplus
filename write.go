@@ -289,6 +289,19 @@ func (v *Volume) putFile(parent uint32, name string, old *catalogFile, data []by
 	if err != nil {
 		return err
 	}
+	// Refuse before any data is written what the free blocks cannot hold with the
+	// B-tree growth of the two catalog records (issue #88). A replacement deletes
+	// the same two records first: their nodes return to the tree's free list and
+	// the reinsert reuses them, so it is charged no catalog growth.
+	bs := int64(v.vh.BlockSize)
+	inserts := uint32(2)
+	if old != nil {
+		inserts = 0
+	}
+	if err := t.roomFor(uint32((int64(len(data))+bs-1)/bs), inserts); err != nil {
+		v.abort()
+		return err
+	}
 	if err := t.createFile(parent, name, data, mode, old); err != nil {
 		v.abort()
 		return err
