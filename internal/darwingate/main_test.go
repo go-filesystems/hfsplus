@@ -31,6 +31,16 @@ func TestUnreadableInputIsExit2(t *testing.T) {
 	}
 }
 
+func TestKilledTestIsNamedAsStarted(t *testing.T) {
+	in := ev("run", "p", "TestDarwinA") + ev("fail", "p", "")
+	code, out := gate(t, in, "-require", "TestDarwinA", "-require", "TestDarwinB")
+	if code != 1 ||
+		!strings.Contains(out, "TestDarwinA: started but never finished") ||
+		!strings.Contains(out, "TestDarwinB: required test never ran") {
+		t.Fatalf("code %d: %s", code, out)
+	}
+}
+
 func TestAllPassIsGreen(t *testing.T) {
 	in := ev("pass", "p", "TestDarwinA") + ev("pass", "p", "TestDarwinA/sub") + ev("pass", "p", "")
 	code, out := gate(t, in, "-require", "TestDarwinA")

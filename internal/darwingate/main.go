@@ -66,6 +66,7 @@ func run(args []string, in io.Reader, out, errw io.Writer) int {
 
 	results := map[string]result{}
 	failedPkgs := map[string]bool{}
+	started := map[string]bool{}
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 1<<20), 16<<20)
 	for sc.Scan() {
@@ -79,6 +80,11 @@ func run(args []string, in io.Reader, out, errw io.Writer) int {
 			return 2
 		}
 		switch ev.Action {
+		case "run":
+			if ev.Test != "" && !strings.Contains(ev.Test, "/") {
+				started[ev.Test] = true
+			}
+			continue
 		case "pass", "fail", "skip":
 		default:
 			continue
@@ -123,6 +129,10 @@ func run(args []string, in io.Reader, out, errw io.Writer) int {
 	for _, n := range require {
 		if _, ok := results[n]; !ok {
 			bad++
+			if started[n] {
+				fmt.Fprintf(out, "BAD   %s: started but never finished (process killed?)\n", n)
+				continue
+			}
 			fmt.Fprintf(out, "BAD   %s: required test never ran\n", n)
 		}
 	}
