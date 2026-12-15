@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
 	"testing"
 )
 
@@ -91,6 +92,12 @@ func TestTornCatalogNeverCarriesTheCleanBit(t *testing.T) {
 					tornSet++
 					t.Errorf("%s/%s write %d: the volume is torn (%v) and the disk says cleanly unmounted", o.name, l.name, n, bad)
 				}
+				// The alternate header is the fallback copy: it must not
+				// claim a clean unmount either (#97 review).
+				if alt := rw.img[len(rw.img)-1024:]; alt[vhAttributes+2]&(kHFSVolumeUnmountedBit>>8) != 0 {
+					tornSet++
+					t.Errorf("%s/%s write %d: the volume is torn (%v) and the ALTERNATE header says cleanly unmounted", o.name, l.name, n, bad)
+				}
 				if !errors.Is(bad, ErrCorrupt) {
 					t.Errorf("%s/%s write %d: torn volume reports %v, want ErrCorrupt", o.name, l.name, n, bad)
 				}
@@ -100,5 +107,55 @@ func TestTornCatalogNeverCarriesTheCleanBit(t *testing.T) {
 	t.Logf("%d faulted runs: %d torn, of them %d with the unmounted bit set", runs, torn, tornSet)
 	if torn == 0 {
 		t.Error("no run tore the volume: the sweep no longer reaches the tear it guards")
+	}
+}
+
+// TestDirtyMarkWriteFailureIsReturned: a failure of either header write of the
+// dirty mark, at every durability level, is the error of the mutation (it is
+// not swallowed and the commit does not go on past an unmarked volume).
+func TestDirtyMarkWriteFailureIsReturned(t *testing.T) {
+	for _, d := range []Durability{DurabilityStrict, DurabilityMounted, DurabilityLazy} {
+		p := sparseImage(t, 8<<20)
+		orig, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		probe, err := OpenFileWritable(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := probe.SetDurability(d); err != nil {
+			t.Fatal(err)
+		}
+		pc := instrument(probe)
+		if err := probe.MkDir("/d", 0o755); err != nil {
+			t.Fatal(err)
+		}
+		k := 0
+		for k < len(pc.writes) && pc.writes[k].off != volumeHeaderOffset {
+			k++
+		}
+		probe.Close()
+		if k+1 >= len(pc.writes) {
+			t.Fatalf("%v: no dirty mark found in %d writes", d, len(pc.writes))
+		}
+		for _, i := range []int{k, k + 1} { // the primary, then the alternate header
+			if err := os.WriteFile(p, orig, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			v, err := OpenFileWritable(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := v.SetDurability(d); err != nil {
+				t.Fatal(err)
+			}
+			c := instrument(v)
+			c.failAt = i
+			if err := v.MkDir("/d", 0o755); !errors.Is(err, errInjected) {
+				t.Errorf("%v: failure at the dirty-mark write %d: err = %v", d, i, err)
+			}
+			v.Close()
+		}
 	}
 }

@@ -155,13 +155,10 @@ func (v *Volume) flushHeld(meta, hdrP, hdrA []writeRun, old []byte, journaled bo
 	pOff, aOff := int64(volumeHeaderOffset), v.altOff
 	if !v.held && (v.cleanOnDisk || journaled) {
 		v.restoreUnmounted, v.restoreJournaled = v.cleanOnDisk, journaled
-		old[vhAttributes+2] &^= kHFSVolumeUnmountedBit >> 8
-		old[vhAttributes+2] &^= kHFSVolumeJournaledBit >> 8
-		v.touched = true
-		if err := v.putAt(old, pOff); err != nil {
+		if err := v.markDirty(old); err != nil {
 			return err
 		}
-		// The dirty mark (and the data written so far) before any sector moves.
+		// The dirty mark (both headers) (and the data written so far) before any sector moves.
 		if err := v.fsync(); err != nil {
 			return err
 		}

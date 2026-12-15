@@ -431,10 +431,7 @@ func (v *Volume) flush() error {
 			*h.dst = []writeRun{{off: h.off, data: b}}
 		}
 		// Make the crash visible before anything the old header references moves.
-		old[vhAttributes+2] &^= kHFSVolumeUnmountedBit >> 8
-		old[vhAttributes+2] &^= kHFSVolumeJournaledBit >> 8
-		v.touched = true
-		if err := v.putAt(old, pOff); err != nil {
+		if err := v.markDirty(old); err != nil {
 			return err
 		}
 		v.dataDirty = true // fsync below covers it
@@ -467,6 +464,31 @@ func (v *Volume) flush() error {
 		}
 	}
 	v.commitDone()
+	return nil
+}
+
+// markDirty clears the unmounted and journaled bits of both volume headers on the
+// medium, the primary from old (its current bytes) and the alternate from what is
+// read at its offset, before anything their records reference moves. The caller
+// fsyncs. The alternate is the copy the OS falls back on when the primary is
+// unusable, so a copy still saying "cleanly unmounted" would let a mount after a
+// torn commit skip the check TN1150 requires (go-filesystems/hfsplus#97 review).
+// The cost is one more 512-byte write, under the fsync the caller already takes.
+func (v *Volume) markDirty(old []byte) error {
+	alt := make([]byte, 512)
+	if _, err := v.readUnder(alt, v.altOff); err != nil && err != io.EOF {
+		return err
+	}
+	v.touched = true
+	for _, h := range []struct {
+		off int64
+		buf []byte
+	}{{volumeHeaderOffset, old}, {v.altOff, alt}} {
+		h.buf[vhAttributes+2] &^= (kHFSVolumeUnmountedBit | kHFSVolumeJournaledBit) >> 8
+		if err := v.putAt(h.buf, h.off); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
