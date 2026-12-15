@@ -10,6 +10,11 @@ on:
 permissions:
   contents: read
 
+# A superseded push must not keep a (scarce, org-shared) hosted macOS slot busy.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # Native runners: full build + vet + test (coverage) for the two
   # architectures GitHub provides natively. The committed gzipped raw HFS+
@@ -216,6 +221,119 @@ jobs:
             echo "::endgroup::"
           done
           exit $rc
+
+  # macOS: the *_darwin_test.go suites (hdiutil images, fsck_hfs on images the
+  # driver wrote, kernel journal replay, crash images) are build-tagged darwin
+  # and never run on the Linux lanes, so a change that broke macOS
+  # interoperability could merge green (#91). Results are compared with macOS's
+  # own tools, so the hosted runner's speed does not matter. Runner label:
+  # https://docs.github.com/en/actions/using-github-hosted-runners/about-github-hosted-runners
+  #
+  # Every TestDarwin* test must PASS (internal/darwingate judges `go test
+  # -json`). 6 of the 8 journal kernel-replay oracles run with
+  # HFSPLUS_JOURNAL_ORACLE=1, each in its own process. The other two,
+  # TestDarwinJournalWriterDataKernelReplay and
+  # TestDarwinJournalWriterBatchKernelReplay, are killed on the hosted runner
+  # and stay gated (#101). Only those two, TestDarwinWriteLatencyVsMacOS
+  # (HFSPLUS_MEASURE) and TestDarwinMountOfCrashedJournaled
+  # (HFSPLUS_MOUNT_EXPERIMENT) may skip.
+  macos:
+    name: macos darwin suites
+    runs-on: macos-latest
+    timeout-minutes: 50
+    steps:
+      - name: Checkout hfsplus
+        uses: actions/checkout@v7
+        with:
+          path: go-filesystems/hfsplus
+
+      - name: Checkout interface (sibling replace target)
+        uses: actions/checkout@v7
+        with:
+          repository: go-filesystems/interface
+          path: go-filesystems/interface
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.5'
+          check-latest: true
+          cache: true
+          cache-dependency-path: go-filesystems/hfsplus/go.mod
+
+      - name: Test (darwin suites)
+        working-directory: go-filesystems/hfsplus
+        env:
+          CGO_ENABLED: "0"
+        # HFSPLUS_JOURNAL_ORACLE=1 opts in a kernel-replay oracle. Each of the
+        # 6 oracles below runs in its own go test process, so a process kill
+        # (as happened to the Data and Batch oracles, #101) is attributed to
+        # one test and cannot hide the others. Those two stay off (they skip
+        # without the variable) until #101 is fixed.
+        # HFSPLUS_MEASURE (a timing test that wants a quiet machine) and
+        # HFSPLUS_MOUNT_EXPERIMENT (an experiment) stay off too; with the
+        # Data oracle these are the only skips the gate accepts.
+        run: |
+          # go test's own verdict is judged by the gate (a failed package,
+          # a build error and a skip are all read from the JSON).
+          go test -json -count=1 -timeout=40m -run 'TestDarwin' -skip '^(TestDarwinJournalWriterKernelReplay|TestDarwinJournalWriterFullKernelReplay|TestDarwinJournalWriterMountedKernelReplay|TestDarwinJournalWriterFallbackFsck|TestDarwinReplayMatchesKernel|TestDarwinWriteIntoJournaledImageWithTransactions)$' ./... > darwin.json || true
+          HFSPLUS_JOURNAL_ORACLE=1 go test -json -count=1 -timeout=40m -run '^TestDarwinJournalWriterKernelReplay$' . >> darwin.json || true
+          HFSPLUS_JOURNAL_ORACLE=1 go test -json -count=1 -timeout=40m -run '^TestDarwinJournalWriterFullKernelReplay$' . >> darwin.json || true
+          HFSPLUS_JOURNAL_ORACLE=1 go test -json -count=1 -timeout=40m -run '^TestDarwinJournalWriterMountedKernelReplay$' . >> darwin.json || true
+          HFSPLUS_JOURNAL_ORACLE=1 go test -json -count=1 -timeout=40m -run '^TestDarwinJournalWriterFallbackFsck$' . >> darwin.json || true
+          HFSPLUS_JOURNAL_ORACLE=1 go test -json -count=1 -timeout=40m -run '^TestDarwinReplayMatchesKernel$' . >> darwin.json || true
+          HFSPLUS_JOURNAL_ORACLE=1 go test -json -count=1 -timeout=40m -run '^TestDarwinWriteIntoJournaledImageWithTransactions$' . >> darwin.json || true
+          go run ./internal/darwingate \
+            -allow-skip TestDarwinWriteLatencyVsMacOS=HFSPLUS_MEASURE \
+            -allow-skip TestDarwinMountOfCrashedJournaled=HFSPLUS_MOUNT_EXPERIMENT \
+            -allow-skip TestDarwinJournalWriterDataKernelReplay=go-filesystems/hfsplus#101 \
+            -allow-skip TestDarwinJournalWriterBatchKernelReplay=go-filesystems/hfsplus#101 \
+            -require TestDarwinJournalWriterKernelReplay \
+            -require TestDarwinJournalWriterFullKernelReplay \
+            -require TestDarwinJournalWriterMountedKernelReplay \
+            -require TestDarwinJournalWriterFallbackFsck \
+            -require TestDarwinReplayMatchesKernel \
+            -require TestDarwinWriteIntoJournaledImageWithTransactions \
+            < darwin.json
+
+      - name: Upload go test -json
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: darwin-test-json
+          path: go-filesystems/hfsplus/darwin.json
+          if-no-files-found: ignore
+
+  # Known vulnerabilities in the module's dependencies and the Go standard
+  # library it is built with.
+  govulncheck:
+    name: govulncheck
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout hfsplus
+        uses: actions/checkout@v7
+        with:
+          path: go-filesystems/hfsplus
+
+      - name: Checkout interface (sibling replace target)
+        uses: actions/checkout@v7
+        with:
+          repository: go-filesystems/interface
+          path: go-filesystems/interface
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.27.5'
+          check-latest: true
+          cache: true
+          cache-dependency-path: go-filesystems/hfsplus/go.mod
+
+      - name: govulncheck
+        working-directory: go-filesystems/hfsplus
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
 
   # 32-bit: int is 32 bits wide, so a subtraction converted to int (a sort
   # comparator over byte offsets) wraps where 64-bit does not. An x86-64 runner
