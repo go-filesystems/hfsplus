@@ -40,6 +40,8 @@ func TestPutFileFaultSweep(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
+			tornCount, tornClean := 0, 0
+			defer func() { t.Logf("torn outcomes: %d, of them with the unmounted bit set: %d", tornCount, tornClean) }()
 			open := func() (*Volume, *faultRW) {
 				rw := &faultRW{img: bytes.Clone(img)}
 				v, err := OpenWritableAt(rw, int64(len(img)))
@@ -65,7 +67,8 @@ func TestPutFileFaultSweep(t *testing.T) {
 			// disk, so the old state must be intact. A failed WRITE may land in
 			// the commit itself, which a volume without a journal cannot make
 			// atomic: the file is then the old one OR the complete new one, never
-			// a mix; a torn catalog node is logged (filed as a follow-up issue).
+			// a mix, or a torn catalog node whose volume header still says "not cleanly
+			// unmounted" (hfsplus#87): a torn outcome with the bit set fails the test.
 			check := func(kind string, n int64, rw *faultRW, got error) {
 				v2, err := Open(bytesReaderAt(rw.img), int64(len(rw.img)))
 				if got != nil {
@@ -74,7 +77,14 @@ func TestPutFileFaultSweep(t *testing.T) {
 					}
 					torn := func(err error) bool {
 						if kind == "write" && errors.Is(err, ErrCorrupt) {
-							t.Logf("%s %d: refused (%v) during the commit, catalog torn: %v", kind, n, got, err)
+							tornCount++
+							// A tear is allowed only where the disk still declares the volume
+							// not cleanly unmounted (TN1150, Volume Attributes): the next
+							// mount then checks it before trusting it.
+							if diskSaysClean(rw.img) {
+								tornClean++
+								t.Errorf("%s %d: refused (%v), catalog torn (%v) and the unmounted bit is SET on the disk", kind, n, got, err)
+							}
 							return true
 						}
 						return false
@@ -134,6 +144,12 @@ func TestPutFileFaultSweep(t *testing.T) {
 			}
 		})
 	}
+}
+
+// diskSaysClean reports whether the primary volume header of img carries
+// kHFSVolumeUnmountedBit.
+func diskSaysClean(img []byte) bool {
+	return img[volumeHeaderOffset+vhAttributes+2]&(kHFSVolumeUnmountedBit>>8) != 0
 }
 
 // An overwrite that does not fit beside the old file is refused, and the old
