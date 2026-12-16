@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"testing"
+	"time"
 )
 
 // TestJournaledPutFileFaultSweep is TestPutFileFaultSweep (audit_putfile_faults_test.go)
@@ -30,6 +31,12 @@ import (
 // barriers of the unfaulted run is injected once, the injection is checked to have
 // fired, and the number of injections is asserted against N.
 func TestJournaledPutFileFaultSweep(t *testing.T) {
+	// The dates are part of the compared B-tree bytes: pin the clocks.
+	fixed := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	oldNow, oldHFS := timeNow, hfsNow
+	timeNow = func() time.Time { return fixed }
+	hfsNow = func() time.Time { return fixed }
+	t.Cleanup(func() { timeNow, hfsNow = oldNow, oldHFS })
 	// A 256 KiB journal: its data bound is 32 KiB (dataBound), so 3 blocks are
 	// staged and 12 blocks are written in place.
 	img, _ := journalImage(t, 0x40000, 100, 0x4400)
@@ -179,13 +186,13 @@ func journaledSweep(t *testing.T, img, old, want []byte, setup, op func(v *Volum
 		return v, rw
 	}
 	v, rw := open()
-	oldFree, oldMap := replayedFree(t, rw.img), replayedBitmap(t, rw.img)
+	oldFree, oldMap, oldTrees := replayedFree(t, rw.img), replayedBitmap(t, rw.img), replayedTrees(t, rw.img)
 	r0, w0, s0 := rw.reads.Load(), rw.writes.Load(), rw.syncs.Load()
 	if err := op(v); err != nil {
 		t.Fatalf("the unfaulted operation: %v", err)
 	}
 	reads, writes, syncs := rw.reads.Load()-r0, rw.writes.Load()-w0, rw.syncs.Load()-s0
-	newFree, newMap := replayedFree(t, rw.img), replayedBitmap(t, rw.img)
+	newFree, newMap, newTrees := replayedFree(t, rw.img), replayedBitmap(t, rw.img), replayedTrees(t, rw.img)
 	// The floor comes from the commit protocol (journal_writer.go commit): a group
 	// writes its transaction into the ring, then one in-place run per run of T_k;
 	// the first group of a session also writes the primary header in place and H_1,
@@ -263,6 +270,16 @@ func journaledSweep(t *testing.T, img, old, want []byte, setup, op func(v *Volum
 		}
 		if !bytes.Equal(bm, map[string][]byte{"old": oldMap, "new": newMap}[got]) {
 			return "", fmt.Errorf("content is %s but the replayed bitmap is not the %s bitmap", got, got)
+		}
+		// The metadata B-trees must be the bytes of the state too: the catalog, extents
+		// and attributes trees and the header counts (the clock is pinned, so the
+		// dates are equal). The bitmap and the content alone cannot see a torn tree.
+		tb, err := treeBytes(v2)
+		if err != nil {
+			return "", err
+		}
+		if !bytes.Equal(tb, map[string][]byte{"old": oldTrees, "new": newTrees}[got]) {
+			return "", fmt.Errorf("content is %s but the replayed B-trees are not the %s trees", got, got)
 		}
 		return got, nil
 	}
