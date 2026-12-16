@@ -82,6 +82,11 @@ func diff(a, b []string) (only, dup []string) {
 // hand-written, and a test missing from it would run, pass or fail unseen.
 func TestWorkflowGatesEveryDarwinTest(t *testing.T) {
 	root := filepath.Join("..", "..")
+	// The emulated lanes run a cross-compiled test binary away from the
+	// sources; the native lanes (which have go.mod beside the tree) judge it.
+	if _, err := os.Stat(filepath.Join(root, "go.mod")); err != nil {
+		t.Skipf("source tree not present (%v): judged on the native lanes", err)
+	}
 	listed, err := darwinTests(root)
 	if err != nil {
 		t.Fatal(err)
