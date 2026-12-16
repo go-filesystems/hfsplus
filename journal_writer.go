@@ -375,10 +375,15 @@ func (v *Volume) journalHeaderRuns(off int64) ([]writeRun, error) {
 	b := slices.Clone(buf)
 	copy(b[vhLastMountedVersion:], "HFSJ")
 	b[vhAttributes+2] &^= kHFSVolumeUnmountedBit >> 8
-	// The primary header alone decides, on purpose: both headers are rewritten
-	// from the same buffer, so the alternate cannot hold a different verdict
-	// afterwards, and a dirty primary is never turned clean because the alternate
-	// said so (TestJournalCloseWithDisagreeingHeaders, both disagreeing cases).
+	// The primary header alone decides, on purpose. flushJournal calls this once
+	// per header (each call clones its own region), but every call applies the same
+	// condition, v.cleanOnDisk, which closeJournal also tests before committing
+	// T_c: so the alternate cannot hold a different verdict afterwards, and a dirty
+	// primary is never turned clean because the alternate said so
+	// (TestJournalCloseWithDisagreeingHeaders, both disagreeing cases). TN1150
+	// (Volume Header, kHFSVolumeUnmountedBit) makes the unmounted bit the mark of
+	// a volume flushed before unmount; the alternate header, it says, is meant for
+	// repair utilities only.
 	if v.jw.closing && v.cleanOnDisk {
 		b[vhAttributes+2] |= kHFSVolumeUnmountedBit >> 8 // T_c: the clean mark (design section 7)
 	}
