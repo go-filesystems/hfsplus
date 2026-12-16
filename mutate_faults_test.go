@@ -17,6 +17,40 @@ type faultRW struct {
 	img                           []byte
 	failRead, failWrite, failSync int64
 	reads, writes, syncs          atomic.Int64
+
+	// track logs every write (hfsplus#89): its bytes before and after, and barrier is
+	// the length of the log at the last completed barrier, so hist[barrier:] are the
+	// writes no barrier has made durable yet.
+	track   bool
+	hist    []loggedWrite
+	barrier int
+}
+
+// loggedWrite is a write with the bytes it replaced.
+type loggedWrite struct {
+	off      int64
+	old, new []byte
+}
+
+// pending returns the writes made since the last completed barrier.
+func (f *faultRW) pending() []loggedWrite { return f.hist[f.barrier:] }
+
+// powerCut returns the image a power cut now would leave on a device that persists
+// the writes before the last barrier, and ANY subset of the pending ones (keep[i]:
+// pending write i reached the medium), in any order of arrival but the program's own
+// for the kept ones. Overlapping writes resolve in program order.
+func (f *faultRW) powerCut(keep []bool) []byte {
+	img := bytes.Clone(f.img)
+	p := f.pending()
+	for i := len(p) - 1; i >= 0; i-- {
+		copy(img[p[i].off:], p[i].old)
+	}
+	for i, w := range p {
+		if keep[i] {
+			copy(img[w.off:], w.new)
+		}
+	}
+	return img
 }
 
 var errInjectedIO = errors.New("injected io failure")
@@ -35,6 +69,9 @@ func (f *faultRW) WriteAt(p []byte, off int64) (int, error) {
 	if off < 0 || off+int64(len(p)) > int64(len(f.img)) {
 		return 0, errors.New("write out of range")
 	}
+	if f.track {
+		f.hist = append(f.hist, loggedWrite{off, bytes.Clone(f.img[off : off+int64(len(p))]), bytes.Clone(p)})
+	}
 	return copy(f.img[off:], p), nil
 }
 
@@ -42,6 +79,7 @@ func (f *faultRW) Sync() error {
 	if f.syncs.Add(1) == f.failSync {
 		return errInjectedIO
 	}
+	f.barrier = len(f.hist)
 	return nil
 }
 

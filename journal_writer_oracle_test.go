@@ -101,6 +101,11 @@ func jwConsistent(v *Volume, base consistency) string {
 		return "header: " + err.Error()
 	}
 	hf, hd, next, _ := headerCounts(raw)
+	for name, fd := range map[string]forkData{"catalog": v.vh.CatalogFile, "extents": v.vh.ExtentsFile, "attributes": v.vh.AttributesFile} {
+		if why := btreeStructure(v, fd); why != "" {
+			return name + " tree: " + why
+		}
+	}
 	switch {
 	case int(hf)-base.fileOff != f:
 		return fmt.Sprintf("fileCount %d, catalog holds %d", int(hf)-base.fileOff, f)
