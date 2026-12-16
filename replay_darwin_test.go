@@ -164,13 +164,16 @@ func TestDarwinReplayMatchesKernel(t *testing.T) {
 			t.Logf("attempt %d: macOS cannot mount the clone: %v", attempt, err)
 			continue
 		}
-		plain, err := Open(bytesReaderAt(snap), int64(len(snap)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		// The control: a torn unreplayed image counts as "differs" (hfsplus#105);
+		// The control: a torn unreplayed image counts as "differs" (hfsplus#105),
+		// and so does one that does not even open (openTrees returns ErrCorrupt);
 		// the replay-vs-kernel comparison below stays strict.
-		differs, why, err := controlDiffers(func() ([]string, error) { return tryFileDigests(plain) }, want)
+		differs, why, err := controlDiffers(func() ([]string, error) {
+			plain, err := Open(bytesReaderAt(snap), int64(len(snap)))
+			if err != nil {
+				return nil, err
+			}
+			return tryFileDigests(plain)
+		}, want)
 		if err != nil {
 			t.Fatalf("control (no replay): %v", err)
 		}
