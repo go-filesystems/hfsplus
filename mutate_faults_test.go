@@ -17,6 +17,27 @@ type faultRW struct {
 	img                           []byte
 	failRead, failWrite, failSync int64
 	reads, writes, syncs          atomic.Int64
+
+	// track records, for every write since the last completed barrier, the bytes it
+	// replaced, so powerLoss can drop what no barrier made durable (hfsplus#89).
+	track bool
+	pend  []undoWrite
+}
+
+// undoWrite is the content of img[off:off+len(old)] before a write.
+type undoWrite struct {
+	off int64
+	old []byte
+}
+
+// powerLoss discards every write made since the last completed barrier, newest
+// first: the image a power cut at this instant would leave when the device
+// persists nothing it was not asked to flush.
+func (f *faultRW) powerLoss() {
+	for i := len(f.pend) - 1; i >= 0; i-- {
+		copy(f.img[f.pend[i].off:], f.pend[i].old)
+	}
+	f.pend = nil
 }
 
 var errInjectedIO = errors.New("injected io failure")
@@ -35,6 +56,9 @@ func (f *faultRW) WriteAt(p []byte, off int64) (int, error) {
 	if off < 0 || off+int64(len(p)) > int64(len(f.img)) {
 		return 0, errors.New("write out of range")
 	}
+	if f.track {
+		f.pend = append(f.pend, undoWrite{off, bytes.Clone(f.img[off : off+int64(len(p))])})
+	}
 	return copy(f.img[off:], p), nil
 }
 
@@ -42,6 +66,7 @@ func (f *faultRW) Sync() error {
 	if f.syncs.Add(1) == f.failSync {
 		return errInjectedIO
 	}
+	f.pend = nil
 	return nil
 }
 

@@ -85,43 +85,60 @@ func TestJournaledPutFileFaultSweep(t *testing.T) {
 	}
 
 	var totalPoints, totalCases int
-	for _, c := range commits {
-		for _, o := range ops {
-			for _, s := range sizes {
-				symlink := o.want == nil
-				if symlink && s.name == "large" {
-					continue // a symlink has no data size: one run
+	for _, session := range []string{"fresh", "same"} {
+		for _, c := range commits {
+			for _, o := range ops {
+				for _, s := range sizes {
+					symlink := o.want == nil
+					if symlink && s.name == "large" {
+						continue // a symlink has no data size: one run
+					}
+					var want []byte
+					if !symlink {
+						want = o.want(s)
+					}
+					name := fmt.Sprintf("%s/%s/%s/%s", session, c.name, o.name, s.name)
+					t.Run(name, func(t *testing.T) {
+						points := journaledSweep(t, img, s.old, want, func(v *Volume) error { return o.setup(v, s) },
+							func(v *Volume) error { return c.run(v, func() error { return o.op(v, s) }) },
+							symlink, session == "fresh", s.name == "large" && o.name != "truncate") // truncate writes no data: no data barrier
+						totalPoints += points
+						totalCases++
+					})
 				}
-				var want []byte
-				if !symlink {
-					want = o.want(s)
-				}
-				name := fmt.Sprintf("%s/%s/%s", c.name, o.name, s.name)
-				t.Run(name, func(t *testing.T) {
-					points := journaledSweep(t, img, s.old, want, func(v *Volume) error { return o.setup(v, s) },
-						func(v *Volume) error { return c.run(v, func() error { return o.op(v, s) }) }, symlink)
-					totalPoints += points
-					totalCases++
-				})
 			}
 		}
 	}
-	// 3 commit styles x (3 data operations x 2 sizes + 1 symlink): a case dropped
-	// from the matrix fails here, as a fault point dropped from a case fails in
-	// journaledSweep.
-	if totalCases != 21 {
-		t.Errorf("%d cases ran, want 21", totalCases)
+	// 2 sessions x 3 commit styles x (3 data operations x 2 sizes + 1 symlink): a
+	// case dropped from the matrix fails here, as a fault point dropped from a case
+	// fails in journaledSweep.
+	if totalCases != 42 {
+		t.Errorf("%d cases ran, want 42", totalCases)
 	}
 	t.Logf("%d cases, %d fault points injected", totalCases, totalPoints)
+}
+
+// replayedFree is the number of free blocks the bitmap of img holds once its
+// journal is replayed.
+func replayedFree(t *testing.T, img []byte) uint32 {
+	t.Helper()
+	v, err := Open(bytesReaderAt(img), int64(len(img)), WithJournalReplay())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.reconcileFreeBlocks(); err != nil {
+		t.Fatal(err)
+	}
+	return v.vh.FreeBlocks
 }
 
 // journaledSweep injects, one at a time, every read, write and barrier fault of
 // op on a journaled copy of img, then checks the replayed image against the two
 // admissible states. It returns the number of injections made.
-func journaledSweep(t *testing.T, img, old, want []byte, setup, op func(v *Volume) error, symlink bool) int {
+func journaledSweep(t *testing.T, img, old, want []byte, setup, op func(v *Volume) error, symlink, fresh, large bool) int {
 	t.Helper()
-	open := func() (*Volume, *faultRW) {
-		rw := &faultRW{img: bytes.Clone(img)}
+	base := jwBaseline(t, img)
+	openJ := func(rw *faultRW) *Volume {
 		v, err := OpenWritableAt(rw, int64(len(img)))
 		if err != nil {
 			t.Fatal(err)
@@ -130,27 +147,61 @@ func journaledSweep(t *testing.T, img, old, want []byte, setup, op func(v *Volum
 		if v.jw == nil {
 			t.Fatalf("journal writes are off (%v): the sweep would not be on a journaled path", v.jwReason)
 		}
+		return v
+	}
+	// open returns the volume with the setup committed. fresh: the session is closed
+	// and reopened after the setup, so the setup's transaction is CHECKPOINTED (not
+	// live in the journal) and the operation is the session's first commit (group 1:
+	// T_1, the header written in place, two barriers). Otherwise the setup's
+	// transaction T_{k-1} is still live and the operation is a later commit, whose
+	// header H_k = [T_{k-1}] makes a replay re-apply T_{k-1} over the same metadata
+	// blocks (the reviewer's finding on #107: that masks a torn in-place write).
+	open := func(loss bool) (*Volume, *faultRW) {
+		rw := &faultRW{img: bytes.Clone(img)}
+		v := openJ(rw)
 		if err := setup(v); err != nil {
 			t.Fatal(err)
 		}
 		if err := v.Sync(); err != nil { // the setup is the committed pre-state
 			t.Fatal(err)
 		}
+		if fresh {
+			if err := v.Close(); err != nil {
+				t.Fatal(err)
+			}
+			v = openJ(rw)
+		}
+		rw.track = loss
+		rw.pend = nil
 		return v, rw
 	}
-	v, rw := open()
+	v, rw := open(false)
+	oldFree := replayedFree(t, rw.img)
 	r0, w0, s0 := rw.reads.Load(), rw.writes.Load(), rw.syncs.Load()
 	if err := op(v); err != nil {
 		t.Fatalf("the unfaulted operation: %v", err)
 	}
 	reads, writes, syncs := rw.reads.Load()-r0, rw.writes.Load()-w0, rw.syncs.Load()-s0
-	if reads < 3 || writes < 2 || syncs < 1 {
-		t.Fatalf("the operation made %d reads, %d writes and %d barriers; the sweep would be vacuous", reads, writes, syncs)
+	newFree := replayedFree(t, rw.img)
+	// The floor comes from the commit protocol (journal_writer.go commit): a group
+	// writes its transaction into the ring, then one in-place run per run of T_k;
+	// the first group of a session also writes the primary header in place and H_1,
+	// with two barriers, while a later group has one barrier and its header only if
+	// it changed. A large write adds the barrier that makes its in-place data durable.
+	minWrites, minSyncs := int64(2), int64(1)
+	if fresh {
+		minWrites, minSyncs = 4, 2
 	}
-	t.Logf("fault points: %d reads, %d writes, %d barriers", reads, writes, syncs)
+	if large {
+		minSyncs++
+	}
+	if reads < 3 || writes < minWrites || syncs < minSyncs {
+		t.Fatalf("the operation made %d reads, %d writes and %d barriers; the protocol needs >= 3, %d and %d", reads, writes, syncs, minWrites, minSyncs)
+	}
+	t.Logf("fault points: %d reads, %d writes, %d barriers; free blocks %d -> %d", reads, writes, syncs, oldFree, newFree)
 	// The fault points must be the same on every run, else the index would not
 	// name the same I/O twice: a second unfaulted run must count the same.
-	v, rw = open()
+	v, rw = open(false)
 	r0, w0, s0 = rw.reads.Load(), rw.writes.Load(), rw.syncs.Load()
 	if err := op(v); err != nil {
 		t.Fatalf("the second unfaulted operation: %v", err)
@@ -164,25 +215,44 @@ func journaledSweep(t *testing.T, img, old, want []byte, setup, op func(v *Volum
 		if err != nil {
 			return "", fmt.Errorf("the replayed image does not open: %w", err)
 		}
+		if msg := jwConsistent(v2, base); msg != "" {
+			return "", fmt.Errorf("the replayed volume is inconsistent: %s", msg)
+		}
+		got, free := "", v2.vh.FreeBlocks
+		if err := v2.reconcileFreeBlocks(); err != nil {
+			return "", fmt.Errorf("the replayed bitmap does not count: %w", err)
+		}
+		if free != v2.vh.FreeBlocks {
+			return "", fmt.Errorf("freeBlocks %d, but the bitmap has %d free", free, v2.vh.FreeBlocks)
+		}
 		if symlink {
 			s, err := v2.ReadLink("/lnk")
 			switch {
 			case errors.Is(err, ErrNotFound):
-				return "old", nil
+				got = "old"
 			case err == nil && s == "/target":
-				return "new", nil
+				got = "new"
+			default:
+				return "", fmt.Errorf("/lnk = %q, %v", s, err)
 			}
-			return "", fmt.Errorf("/lnk = %q, %v", s, err)
+		} else {
+			data, err := v2.ReadFile("/f")
+			switch {
+			case err == nil && bytes.Equal(data, old):
+				got = "old"
+			case err == nil && bytes.Equal(data, want):
+				got = "new"
+			default:
+				return "", fmt.Errorf("/f reads back as %d bytes (%d of them old, %d new), %v",
+					len(data), bytes.Count(data, []byte{0xA5}), bytes.Count(data, []byte{1}), err)
+			}
 		}
-		data, err := v2.ReadFile("/f")
-		switch {
-		case err == nil && bytes.Equal(data, old):
-			return "old", nil
-		case err == nil && bytes.Equal(data, want):
-			return "new", nil
+		// The allocation must be the one of the state the content shows: blocks in
+		// use equal the pre-state's, or the unfaulted result's.
+		if wantFree := map[string]uint32{"old": oldFree, "new": newFree}[got]; free != wantFree {
+			return "", fmt.Errorf("content is %s but freeBlocks is %d, want %d", got, free, wantFree)
 		}
-		return "", fmt.Errorf("/f reads back as %d bytes (%d of them old, %d new), %v",
-			len(data), bytes.Count(data, []byte{0xA5}), bytes.Count(data, []byte{1}), err)
+		return got, nil
 	}
 	// A committed pre-state is the "old" of the sweep: the unfaulted run is "new".
 	// An old state that is also the new one (the operation changed nothing) would
@@ -203,22 +273,30 @@ func journaledSweep(t *testing.T, img, old, want []byte, setup, op func(v *Volum
 		{"write", writes, func(rw *faultRW, i int64) { rw.failWrite = rw.writes.Load() + i }, func(rw *faultRW) bool { return rw.writes.Load() >= rw.failWrite }},
 		{"barrier", syncs, func(rw *faultRW, i int64) { rw.failSync = rw.syncs.Load() + i }, func(rw *faultRW) bool { return rw.syncs.Load() >= rw.failSync }},
 	}
-	for _, k := range kinds {
-		for i := int64(1); i <= k.n; i++ {
-			v, rw := open()
-			k.arm(rw, i)
-			got := op(v)
-			injected++
-			if !k.fired(rw) {
-				t.Errorf("%s %d: the fault never fired", k.name, i)
-				continue
-			}
-			if _, err := state(rw.img); err != nil {
-				t.Errorf("%s %d: operation returned %v; %v", k.name, i, got, err)
+	// Two fault models. loss=false: the failed I/O is the only loss, every earlier
+	// write is kept. loss=true (power cut): at the fault, every write since the last
+	// completed barrier is also discarded, so a barrier fault tests durability.
+	for _, loss := range []bool{false, true} {
+		for _, k := range kinds {
+			for i := int64(1); i <= k.n; i++ {
+				v, rw := open(loss)
+				k.arm(rw, i)
+				got := op(v)
+				injected++
+				if !k.fired(rw) {
+					t.Errorf("%s %d (power loss %v): the fault never fired", k.name, i, loss)
+					continue
+				}
+				if loss {
+					rw.powerLoss()
+				}
+				if _, err := state(rw.img); err != nil {
+					t.Errorf("%s %d (power loss %v): operation returned %v; %v", k.name, i, loss, got, err)
+				}
 			}
 		}
 	}
-	if want := int(reads + writes + syncs); injected != want {
+	if want := 2 * int(reads+writes+syncs); injected != want {
 		t.Errorf("%d injections for %d fault points: a point was skipped", injected, want)
 	}
 	return injected
