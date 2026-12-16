@@ -291,9 +291,14 @@ func (v *Volume) putFile(parent uint32, name string, old *catalogFile, data []by
 		return err
 	}
 	// Refuse before any data is written what the free blocks cannot hold with the
-	// B-tree growth of the two catalog records (issue #88). A replacement deletes
-	// the same two records first: their nodes return to the tree's free list and
-	// the reinsert reuses them, so it is charged no catalog growth.
+	// B-tree growth of the two catalog records (issue #88). A replacement is
+	// charged no catalog growth, as a bound, not a proof: createFile gives it a new
+	// CNID, so its file record keeps its key and size but its thread record changes
+	// key (the old thread is deleted, the new one inserted into the rightmost
+	// leaf); no state was found where that insert needed a node the delete had not
+	// freed. createFile allocates and writes the new data first and removes the old
+	// records last; the new data is charged without the old blocks, the
+	// allocate-before-free rule of #77.
 	bs := int64(v.vh.BlockSize)
 	inserts := uint32(2)
 	if old != nil {
@@ -719,6 +724,13 @@ func (v *Volume) Symlink(target, linkPath string) error {
 	}
 	t, err := v.begin()
 	if err != nil {
+		return err
+	}
+	// The same refusal as putFile, before the target block is written: a link is a
+	// new file (two catalog records) with a one-block data fork at most.
+	bs := int64(v.vh.BlockSize)
+	if err := t.roomFor(uint32((int64(len(target))+bs-1)/bs), 2); err != nil {
+		v.abort()
 		return err
 	}
 	mode := uint16(sIFLNK) | 0o777
