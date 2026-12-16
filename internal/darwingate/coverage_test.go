@@ -5,9 +5,11 @@ import (
 	"go/build"
 	"go/parser"
 	"go/token"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -19,17 +21,49 @@ import (
 // in, whatever the host), then parsed. This is the set `go test -list
 // TestDarwin` prints on a macOS runner, without needing one: the binary of
 // another GOOS cannot be run to list itself.
+//
+// Every package under dir is walked, not only the root one: the lane runs
+// ./..., so a TestDarwin* in another package is gated too. Both the package's
+// own test files (TestGoFiles) and its external ones (XTestGoFiles, package
+// x_test) are read.
 func darwinTests(dir string) ([]string, error) {
+	var names []string
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() {
+			return nil
+		}
+		if n := d.Name(); p != dir && (n == ".git" || n == "testdata" || n == "vendor" || strings.HasPrefix(n, "_")) {
+			return filepath.SkipDir
+		}
+		got, err := darwinTestsIn(p)
+		names = append(names, got...)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(names)
+	return names, nil
+}
+
+// darwinTestsIn is darwinTests for the one package directory dir.
+func darwinTestsIn(dir string) ([]string, error) {
 	ctx := build.Default
 	ctx.GOOS = "darwin"
 	ctx.CgoEnabled = false
 	pkg, err := ctx.ImportDir(dir, 0)
 	if err != nil {
+		if _, none := err.(*build.NoGoError); none {
+			return nil, nil
+		}
 		return nil, err
 	}
 	var names []string
 	fset := token.NewFileSet()
-	for _, f := range pkg.TestGoFiles {
+	for _, f := range append(slices.Clone(pkg.TestGoFiles), pkg.XTestGoFiles...) {
 		file, err := parser.ParseFile(fset, filepath.Join(dir, f), nil, 0)
 		if err != nil {
 			return nil, err
@@ -41,15 +75,20 @@ func darwinTests(dir string) ([]string, error) {
 			}
 		}
 	}
-	sort.Strings(names)
 	return names, nil
 }
 
 var gateFlag = regexp.MustCompile(`-(require|allow-skip) (TestDarwin\w+)`)
 
+// yamlComment matches a YAML comment: a # at the start of a line or after
+// whitespace, to the end of the line.
+var yamlComment = regexp.MustCompile(`(?m)(^|\s)#.*$`)
+
 // gated returns the names a workflow hands to darwingate with -require or
-// -allow-skip: the two ways a TestDarwin test is accounted for.
+// -allow-skip: the two ways a TestDarwin test is accounted for. A flag that
+// appears only in a YAML comment does not count.
 func gated(workflow string) []string {
+	workflow = yamlComment.ReplaceAllString(workflow, "$1")
 	var names []string
 	for _, m := range gateFlag.FindAllStringSubmatch(workflow, -1) {
 		names = append(names, m[2])
@@ -130,5 +169,44 @@ func TestGatedReadsBothFlags(t *testing.T) {
 	got := gated("-allow-skip TestDarwinB=reason \\\n -require TestDarwinA \\\n -require NotOurs")
 	if len(got) != 2 || got[0] != "TestDarwinA" || got[1] != "TestDarwinB" {
 		t.Errorf("gated = %v", got)
+	}
+}
+
+// A flag that only a YAML comment mentions gates nothing.
+func TestGatedIgnoresYAMLComments(t *testing.T) {
+	wf := "run: x \\\n  -require TestDarwinReal \\\n  # -require TestDarwinCommented \\\n  -require TestDarwinTail # -require TestDarwinTrailing\n#-allow-skip TestDarwinTop=why\n"
+	got := gated(wf)
+	if len(got) != 2 || got[0] != "TestDarwinReal" || got[1] != "TestDarwinTail" {
+		t.Errorf("gated = %v, want [TestDarwinReal TestDarwinTail]", got)
+	}
+}
+
+// External test files (package x_test) and sub-packages carry TestDarwin tests
+// the lane (./...) runs too.
+func TestListingReadsXTestAndSubpackages(t *testing.T) {
+	dir := t.TempDir()
+	write := func(rel, src string) {
+		p := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module m\n\ngo 1.22\n")
+	write("a.go", "package a\n")
+	write("a_test.go", "package a\n\nimport \"testing\"\n\nfunc TestDarwinInternal(t *testing.T) {}\nfunc TestOther(t *testing.T) {}\n")
+	write("a_x_test.go", "package a_test\n\nimport \"testing\"\n\nfunc TestDarwinExternal(t *testing.T) {}\n")
+	write("sub/b.go", "package b\n")
+	write("sub/b_darwin_test.go", "package b\n\nimport \"testing\"\n\nfunc TestDarwinSub(t *testing.T) {}\n")
+	write("sub/b_linux_test.go", "package b\n\nimport \"testing\"\n\nfunc TestDarwinLinuxOnly(t *testing.T) {}\n")
+	got, err := darwinTests(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"TestDarwinExternal", "TestDarwinInternal", "TestDarwinSub"}
+	if !slices.Equal(got, want) {
+		t.Errorf("darwinTests = %v, want %v", got, want)
 	}
 }

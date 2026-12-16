@@ -168,17 +168,23 @@ func TestDarwinReplayMatchesKernel(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		plainList := fileDigests(t, plain)
-		if slices.Equal(plainList, want) {
+		// The control: a torn unreplayed image counts as "differs" (hfsplus#105);
+		// the replay-vs-kernel comparison below stays strict.
+		differs, why, err := controlDiffers(func() ([]string, error) { return tryFileDigests(plain) }, want)
+		if err != nil {
+			t.Fatalf("control (no replay): %v", err)
+		}
+		if !differs {
 			t.Logf("attempt %d: the clone shows all %d files without replay; no control, trying again", attempt, len(want))
 			continue
 		}
+		plainList := why
 		v, err := Open(bytesReaderAt(snap), int64(len(snap)), WithJournalReplay())
 		if err != nil {
 			t.Fatalf("replay of a journal macOS wrote: %v", err)
 		}
 		got := fileDigests(t, v)
-		t.Logf("kernel sees %d files, this driver %d with replay, %d without", len(want), len(got), len(plainList))
+		t.Logf("kernel sees %d files, this driver %d with replay; control: %s", len(want), len(got), plainList)
 		if !slices.Equal(got, want) {
 			t.Errorf("replay differs from the kernel; first difference: %s", firstDiff(got, want))
 		}

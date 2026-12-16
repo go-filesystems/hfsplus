@@ -592,9 +592,18 @@ func macNonEmptyFixture(t testing.TB) (img, journal []byte, h journalHeader) {
 // as "name size sha256" lines, sorted.
 func fileDigests(t testing.TB, v *Volume) []string {
 	t.Helper()
+	out, err := tryFileDigests(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// tryFileDigests is fileDigests returning the error instead of failing.
+func tryFileDigests(v *Volume) ([]string, error) {
 	ents, err := v.ListDir("/")
 	if err != nil {
-		t.Fatalf("ListDir: %v", err)
+		return nil, fmt.Errorf("ListDir: %w", err)
 	}
 	var out []string
 	for _, e := range ents {
@@ -603,12 +612,54 @@ func fileDigests(t testing.TB, v *Volume) []string {
 		}
 		b, err := v.ReadFile("/" + e.Name())
 		if err != nil {
-			t.Fatalf("ReadFile %s: %v", e.Name(), err)
+			return nil, fmt.Errorf("ReadFile %s: %w", e.Name(), err)
 		}
 		out = append(out, fmt.Sprintf("%s %d %x", e.Name(), len(b), sha256.Sum256(b)))
 	}
 	sort.Strings(out)
-	return out
+	return out, nil
+}
+
+// controlDiffers judges the NO-REPLAY control of a kernel-replay comparison: the
+// image read as it lies on the medium must NOT show what the kernel shows, else
+// replaying proves nothing. Two outcomes count as "differs": a different listing,
+// and a torn volume (ErrCorrupt) - a clone taken while macOS wrote checkpointed
+// blocks back in place has a half-written catalog, and refusing it is the right
+// answer for such an image (hfsplus#105). Any other error is a real failure and
+// is returned. list reads the unreplayed volume.
+func controlDiffers(list func() ([]string, error), want []string) (differs bool, why string, err error) {
+	got, err := list()
+	switch {
+	case err == nil:
+		return !slices.Equal(got, want), fmt.Sprintf("%d files without replay", len(got)), nil
+	case errors.Is(err, ErrCorrupt):
+		return true, "torn without replay: " + err.Error(), nil
+	default:
+		return false, "", err
+	}
+}
+
+func TestControlDiffersAcceptsATornUnreplayedImage(t *testing.T) {
+	want := []string{"f1 3 abc", "f2 4 def"}
+	torn := fmt.Errorf("ListDir: %w", fmt.Errorf("%w: findLeaf empty index node 3", ErrCorrupt))
+	other := errors.New("disk on fire")
+	cases := []struct {
+		name    string
+		list    func() ([]string, error)
+		differs bool
+		fail    bool
+	}{
+		{"torn catalog", func() ([]string, error) { return nil, torn }, true, false},
+		{"fewer files", func() ([]string, error) { return want[:1], nil }, true, false},
+		{"all files visible", func() ([]string, error) { return want, nil }, false, false},
+		{"other error", func() ([]string, error) { return nil, other }, false, true},
+	}
+	for _, c := range cases {
+		differs, _, err := controlDiffers(c.list, want)
+		if differs != c.differs || (err != nil) != c.fail {
+			t.Errorf("%s: differs=%v err=%v, want differs=%v fail=%v", c.name, differs, err, c.differs, c.fail)
+		}
+	}
 }
 
 // The fixture shows what the replay is for: read as it lies on the medium, the
