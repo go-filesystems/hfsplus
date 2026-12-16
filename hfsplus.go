@@ -643,6 +643,12 @@ func (v *Volume) ListDir(path string) ([]filesystem.DirEntry, error) {
 	if err != nil {
 		return nil, err
 	}
+	if r.rec.file != nil && isDirHardLink(r.rec.file) {
+		// A directory, but one reached through a link this package does not
+		// resolve: unsupported, not "not a directory" (the same answer as a
+		// path that goes through one).
+		return nil, fmt.Errorf("%w: directory hard link %s", ErrUnsupported, path)
+	}
 	if r.rec.folder == nil {
 		return nil, fmt.Errorf("%w: %s", ErrNotDirectory, path)
 	}
