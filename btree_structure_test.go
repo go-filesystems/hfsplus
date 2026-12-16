@@ -37,7 +37,7 @@ func btreeStructure(v *Volume, fd forkData) string {
 	if ns < 512 || ns&(ns-1) != 0 || len(data)%ns != 0 {
 		return fmt.Sprintf("node size %d over a fork of %d bytes", ns, len(data))
 	}
-	if int(total)*ns > len(data) || total == 0 {
+	if uint64(total)*uint64(ns) > uint64(len(data)) || total == 0 { // 64-bit: no wrap on 32-bit targets
 		return fmt.Sprintf("totalNodes %d, fork holds %d nodes", total, len(data)/ns)
 	}
 	node := func(n uint32) []byte { return data[int(n)*ns : (int(n)+1)*ns] }
