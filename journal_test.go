@@ -115,6 +115,14 @@ func journaledImage(t testing.TB, flags uint32, jh []byte, size uint64) (img []b
 	if err != nil {
 		t.Fatal(err)
 	}
+	jibBlock, jBlock = addJournal(t, img, flags, jh, size)
+	return img, jibBlock, jBlock
+}
+
+// addJournal marks img (a formatted volume) journaled, in place: see journaledImage.
+// The last 150 blocks before the alternate header must be free.
+func addJournal(t testing.TB, img []byte, flags uint32, jh []byte, size uint64) (jibBlock, jBlock uint32) {
+	t.Helper()
 	vh, err := readVolumeHeader(bytesReaderAt(img))
 	if err != nil {
 		t.Fatal(err)
@@ -151,7 +159,7 @@ func journaledImage(t testing.TB, flags uint32, jh []byte, size uint64) (img []b
 		}
 	}
 	be.PutUint32(h[0x30:], vh.FreeBlocks-used)
-	return img, jibBlock, jBlock
+	return jibBlock, jBlock
 }
 
 // withJhdrSize returns a copy of header h with jhdr_size js, re-signed.
