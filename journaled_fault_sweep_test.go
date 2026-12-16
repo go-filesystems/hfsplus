@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"testing"
 )
 
@@ -80,11 +81,12 @@ func TestJournaledPutFileFaultSweep(t *testing.T) {
 		{"truncate", func(v *Volume, s sizeCase) error { return v.WriteFile("/f", s.old, 0o644) },
 			func(v *Volume, s sizeCase) error { return v.Truncate("/f", s.truncTo) },
 			func(s sizeCase) []byte { return s.trunc }},
-		{"symlink", func(v *Volume, s sizeCase) error { return nil },
+		// the setup commits a file, so that in the same session the symlink is a LATER commit
+		{"symlink", func(v *Volume, s sizeCase) error { return v.WriteFile("/g", s.old, 0o644) },
 			func(v *Volume, s sizeCase) error { return v.Symlink("/target", "/lnk") }, nil},
 	}
 
-	var totalPoints, totalCases int
+	var totalPoints, totalCuts, totalCases int
 	for _, session := range []string{"fresh", "same"} {
 		for _, c := range commits {
 			for _, o := range ops {
@@ -99,10 +101,11 @@ func TestJournaledPutFileFaultSweep(t *testing.T) {
 					}
 					name := fmt.Sprintf("%s/%s/%s/%s", session, c.name, o.name, s.name)
 					t.Run(name, func(t *testing.T) {
-						points := journaledSweep(t, img, s.old, want, func(v *Volume) error { return o.setup(v, s) },
+						points, cuts := journaledSweep(t, img, s.old, want, func(v *Volume) error { return o.setup(v, s) },
 							func(v *Volume) error { return c.run(v, func() error { return o.op(v, s) }) },
 							symlink, session == "fresh", s.name == "large" && o.name != "truncate") // truncate writes no data: no data barrier
 						totalPoints += points
+						totalCuts += cuts
 						totalCases++
 					})
 				}
@@ -115,7 +118,7 @@ func TestJournaledPutFileFaultSweep(t *testing.T) {
 	if totalCases != 42 {
 		t.Errorf("%d cases ran, want 42", totalCases)
 	}
-	t.Logf("%d cases, %d fault points injected", totalCases, totalPoints)
+	t.Logf("%d cases, %d fault points injected, %d power-cut images checked", totalCases, totalPoints, totalCuts)
 }
 
 // replayedFree is the number of free blocks the bitmap of img holds once its
@@ -135,7 +138,7 @@ func replayedFree(t *testing.T, img []byte) uint32 {
 // journaledSweep injects, one at a time, every read, write and barrier fault of
 // op on a journaled copy of img, then checks the replayed image against the two
 // admissible states. It returns the number of injections made.
-func journaledSweep(t *testing.T, img, old, want []byte, setup, op func(v *Volume) error, symlink, fresh, large bool) int {
+func journaledSweep(t *testing.T, img, old, want []byte, setup, op func(v *Volume) error, symlink, fresh, large bool) (int, int) {
 	t.Helper()
 	base := jwBaseline(t, img)
 	openJ := func(rw *faultRW) *Volume {
@@ -156,7 +159,7 @@ func journaledSweep(t *testing.T, img, old, want []byte, setup, op func(v *Volum
 	// transaction T_{k-1} is still live and the operation is a later commit, whose
 	// header H_k = [T_{k-1}] makes a replay re-apply T_{k-1} over the same metadata
 	// blocks (the reviewer's finding on #107: that masks a torn in-place write).
-	open := func(loss bool) (*Volume, *faultRW) {
+	open := func() (*Volume, *faultRW) {
 		rw := &faultRW{img: bytes.Clone(img)}
 		v := openJ(rw)
 		if err := setup(v); err != nil {
@@ -171,18 +174,18 @@ func journaledSweep(t *testing.T, img, old, want []byte, setup, op func(v *Volum
 			}
 			v = openJ(rw)
 		}
-		rw.track = loss
-		rw.pend = nil
+		rw.track = true // the log starts with the operation
+		rw.hist, rw.barrier = nil, 0
 		return v, rw
 	}
-	v, rw := open(false)
-	oldFree := replayedFree(t, rw.img)
+	v, rw := open()
+	oldFree, oldMap := replayedFree(t, rw.img), replayedBitmap(t, rw.img)
 	r0, w0, s0 := rw.reads.Load(), rw.writes.Load(), rw.syncs.Load()
 	if err := op(v); err != nil {
 		t.Fatalf("the unfaulted operation: %v", err)
 	}
 	reads, writes, syncs := rw.reads.Load()-r0, rw.writes.Load()-w0, rw.syncs.Load()-s0
-	newFree := replayedFree(t, rw.img)
+	newFree, newMap := replayedFree(t, rw.img), replayedBitmap(t, rw.img)
 	// The floor comes from the commit protocol (journal_writer.go commit): a group
 	// writes its transaction into the ring, then one in-place run per run of T_k;
 	// the first group of a session also writes the primary header in place and H_1,
@@ -201,7 +204,7 @@ func journaledSweep(t *testing.T, img, old, want []byte, setup, op func(v *Volum
 	t.Logf("fault points: %d reads, %d writes, %d barriers; free blocks %d -> %d", reads, writes, syncs, oldFree, newFree)
 	// The fault points must be the same on every run, else the index would not
 	// name the same I/O twice: a second unfaulted run must count the same.
-	v, rw = open(false)
+	v, rw = open()
 	r0, w0, s0 = rw.reads.Load(), rw.writes.Load(), rw.syncs.Load()
 	if err := op(v); err != nil {
 		t.Fatalf("the second unfaulted operation: %v", err)
@@ -247,10 +250,19 @@ func journaledSweep(t *testing.T, img, old, want []byte, setup, op func(v *Volum
 					len(data), bytes.Count(data, []byte{0xA5}), bytes.Count(data, []byte{1}), err)
 			}
 		}
-		// The allocation must be the one of the state the content shows: blocks in
-		// use equal the pre-state's, or the unfaulted result's.
+		// The allocation must be the one of the state the content shows: the bitmap
+		// BYTES equal the pre-state's or the unfaulted result's (a count cannot see a
+		// copy-on-write operation that swapped N blocks for N others), and so does the
+		// free count.
 		if wantFree := map[string]uint32{"old": oldFree, "new": newFree}[got]; free != wantFree {
 			return "", fmt.Errorf("content is %s but freeBlocks is %d, want %d", got, free, wantFree)
+		}
+		bm, err := bitmapBytes(v2)
+		if err != nil {
+			return "", err
+		}
+		if !bytes.Equal(bm, map[string][]byte{"old": oldMap, "new": newMap}[got]) {
+			return "", fmt.Errorf("content is %s but the replayed bitmap is not the %s bitmap", got, got)
 		}
 		return got, nil
 	}
@@ -259,6 +271,36 @@ func journaledSweep(t *testing.T, img, old, want []byte, setup, op func(v *Volum
 	// make the oracle vacuous.
 	if !symlink && bytes.Equal(old, want) {
 		t.Fatal("old and new states are equal; the oracle would pass anything")
+	}
+
+	// The journal must hold the operation: take the finished unfaulted run, undo what
+	// it wrote in place after it first wrote the journal (the transaction's blocks
+	// and the primary header, none of the data written before the transaction), and
+	// replay: the journal alone must give the new state. A commit that never writes
+	// its transaction to the ring, or a header that does not reach it, fails here.
+	{
+		jlo := int64(v.jw.loc.off)
+		jhi := jlo + int64(v.jw.loc.hdr.size)
+		inJournal := func(off int64) bool { return off >= jlo && off < jhi }
+		first := -1
+		for i, w := range rw.hist {
+			if inJournal(w.off) {
+				first = i
+				break
+			}
+		}
+		if first < 0 {
+			t.Fatal("the operation wrote nothing to the journal")
+		}
+		cut := bytes.Clone(rw.img)
+		for i := len(rw.hist) - 1; i > first; i-- {
+			if w := rw.hist[i]; !inJournal(w.off) {
+				copy(cut[w.off:], w.old)
+			}
+		}
+		if got, err := state(cut); err != nil || got != "new" {
+			t.Fatalf("the journal alone does not give the new state: %q, %v", got, err)
+		}
 	}
 
 	injected := 0
@@ -273,31 +315,155 @@ func journaledSweep(t *testing.T, img, old, want []byte, setup, op func(v *Volum
 		{"write", writes, func(rw *faultRW, i int64) { rw.failWrite = rw.writes.Load() + i }, func(rw *faultRW) bool { return rw.writes.Load() >= rw.failWrite }},
 		{"barrier", syncs, func(rw *faultRW, i int64) { rw.failSync = rw.syncs.Load() + i }, func(rw *faultRW) bool { return rw.syncs.Load() >= rw.failSync }},
 	}
-	// Two fault models. loss=false: the failed I/O is the only loss, every earlier
-	// write is kept. loss=true (power cut): at the fault, every write since the last
-	// completed barrier is also discarded, so a barrier fault tests durability.
-	for _, loss := range []bool{false, true} {
-		for _, k := range kinds {
-			for i := int64(1); i <= k.n; i++ {
-				v, rw := open(loss)
-				k.arm(rw, i)
-				got := op(v)
-				injected++
-				if !k.fired(rw) {
-					t.Errorf("%s %d (power loss %v): the fault never fired", k.name, i, loss)
-					continue
-				}
-				if loss {
-					rw.powerLoss()
-				}
-				if _, err := state(rw.img); err != nil {
-					t.Errorf("%s %d (power loss %v): operation returned %v; %v", k.name, i, loss, got, err)
-				}
+	// Two fault models. kept: the failed I/O is the only loss, every earlier write is
+	// kept. Power cut (write and barrier faults: a read fault leaves the same pending
+	// writes as the next write's): the device persists the writes before the last
+	// completed barrier and ANY subset of the later ones, so a write the program
+	// ordered after a barrier may land before one it ordered before it.
+	cuts, cutPoints := 0, 0
+	cutAt := func(label string, rw *faultRW) {
+		cutPoints++
+		n := len(rw.pending())
+		subsets := powerSubsets(n)
+		if len(subsets) != subsetCount(n) {
+			t.Fatalf("%d subsets of %d pending writes, want %d", len(subsets), n, subsetCount(n))
+		}
+		for j, keep := range subsets {
+			cuts++
+			if _, err := state(rw.powerCut(keep)); err != nil {
+				t.Errorf("%s, power cut %d/%d (pending %d, kept %v): %v", label, j, len(subsets), n, keep, err)
 			}
 		}
 	}
-	if want := 2 * int(reads+writes+syncs); injected != want {
+	{ // a power cut right after the operation returned: its last writes are unbarriered
+		v, rw := open()
+		if err := op(v); err != nil {
+			t.Fatal(err)
+		}
+		cutAt("after the operation", rw)
+	}
+	for _, k := range kinds {
+		for i := int64(1); i <= k.n; i++ {
+			v, rw := open()
+			k.arm(rw, i)
+			got := op(v)
+			injected++
+			if !k.fired(rw) {
+				t.Errorf("%s %d: the fault never fired", k.name, i)
+				continue
+			}
+			if _, err := state(rw.img); err != nil {
+				t.Errorf("%s %d: operation returned %v; %v", k.name, i, got, err)
+			}
+			if k.name == "read" {
+				continue
+			}
+			cutAt(fmt.Sprintf("%s %d", k.name, i), rw)
+		}
+	}
+	t.Logf("%d power cuts at %d points", cuts, cutPoints)
+	if want := int(reads + writes + syncs); injected != want {
 		t.Errorf("%d injections for %d fault points: a point was skipped", injected, want)
 	}
-	return injected
+	return injected, cuts
+}
+
+// maxExhaustive is the largest pending set whose every subset is enumerated; past
+// it the subsets are the empty one, the full one, each write alone, each write
+// missing, and sampleSubsets pseudo-random ones from a fixed seed.
+const (
+	maxExhaustive = 5
+	sampleSubsets = 24
+)
+
+// subsetCount is the number of power-cut images powerSubsets(n) makes.
+func subsetCount(n int) int {
+	if n <= maxExhaustive {
+		return 1 << n
+	}
+	return 2 + 2*n + sampleSubsets
+}
+
+// powerSubsets lists, deterministically, which of n pending writes reach the medium.
+func powerSubsets(n int) [][]bool {
+	var out [][]bool
+	if n <= maxExhaustive {
+		for m := 0; m < 1<<n; m++ {
+			keep := make([]bool, n)
+			for i := range keep {
+				keep[i] = m>>i&1 == 1
+			}
+			out = append(out, keep)
+		}
+		return out
+	}
+	all, none := make([]bool, n), make([]bool, n)
+	for i := range all {
+		all[i] = true
+	}
+	out = append(out, none, all)
+	for i := 0; i < n; i++ {
+		one, miss := make([]bool, n), bytes.Clone(boolBytes(all))
+		one[i] = true
+		out = append(out, one, bytesBool(miss))
+		out[len(out)-1][i] = false
+	}
+	rng := rand.New(rand.NewPCG(89, uint64(n)))
+	for s := 0; s < sampleSubsets; s++ {
+		keep := make([]bool, n)
+		for i := range keep {
+			keep[i] = rng.IntN(2) == 1
+		}
+		out = append(out, keep)
+	}
+	return out
+}
+
+func boolBytes(b []bool) []byte {
+	out := make([]byte, len(b))
+	for i, x := range b {
+		if x {
+			out[i] = 1
+		}
+	}
+	return out
+}
+
+func bytesBool(b []byte) []bool {
+	out := make([]bool, len(b))
+	for i, x := range b {
+		out[i] = x == 1
+	}
+	return out
+}
+
+// bitmapBytes returns the allocation bitmap of v, bit for bit.
+func bitmapBytes(v *Volume) ([]byte, error) {
+	a, err := v.newAllocator()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, 0, (a.bits+7)/8)
+	for n := uint32(0); n < a.bits; n += 8 {
+		b, ok := a.byteAt(int64(n / 8))
+		if !ok {
+			return nil, fmt.Errorf("the bitmap cannot be read at byte %d: %v", n/8, a.err)
+		}
+		out = append(out, b)
+	}
+	return out, nil
+}
+
+// replayedBitmap is the bitmap of img once its journal is replayed.
+func replayedBitmap(t *testing.T, img []byte) []byte {
+	t.Helper()
+	v, err := Open(bytesReaderAt(img), int64(len(img)), WithJournalReplay())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := bitmapBytes(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
