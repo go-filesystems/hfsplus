@@ -203,6 +203,33 @@ func TestLookupThroughADirectoryHardLinkIsUnsupported(t *testing.T) {
 	}
 }
 
+// ListDir on the directory hard link itself (not through it) is
+// ErrUnsupported, not ErrNotDirectory; on a file hard link or an alias it stays
+// ErrNotDirectory.
+func TestListDirOnADirectoryHardLinkIsUnsupported(t *testing.T) {
+	cases := []struct {
+		name  string
+		patch func([]byte)
+		want  error
+	}{
+		{"directory hard link", patchDirHardLink, ErrUnsupported},
+		{"file hard link", patchFileHardLink, ErrNotDirectory},
+		{"folder alias", patchAlias, ErrNotDirectory},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			v := patchedFileImage(t, c.patch)
+			_, err := v.ListDir("/zz.txt")
+			if !errors.Is(err, c.want) {
+				t.Fatalf("ListDir: %v, want %v", err, c.want)
+			}
+			if c.want == ErrUnsupported && errors.Is(err, ErrNotDirectory) {
+				t.Errorf("%v also claims ErrNotDirectory", err)
+			}
+		})
+	}
+}
+
 // Issue #94 (3): ReadLink refuses a compressed symlink instead of returning its
 // empty data fork as the target.
 func TestReadLinkRefusesACompressedSymlink(t *testing.T) {
