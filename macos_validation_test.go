@@ -430,10 +430,24 @@ func waitMount(mnt string) {
 // macOS: it builds a worst-case fragmented free space, writes a file that must
 // spill into >8 extents, confirms the fork really used the overflow tree, then
 // fsck_hfs -n reports the image clean and macOS reads the exact bytes back.
+//
+// The thousands of spacer-file writes that build the fragmented free space are
+// done against an in-memory image and the result is flushed to disk ONCE: on a
+// file-backed volume every WriteFile is a durable commit with its fsync
+// barriers, which made this test take ~5 minutes (#108). The bytes fsck_hfs
+// and the mount see are identical either way, and the volume is small (8 MiB:
+// ~1000 single-block holes, a >8-extent fork needs 32 of them plus metadata).
 func TestDarwinFragmentedForkFsck(t *testing.T) {
 	requireTools(t)
+	img, err := Mkfs(8<<20, FormatConfig{Label: "FRAG"})
+	if err != nil {
+		t.Fatalf("Mkfs: %v", err)
+	}
+	v, err := OpenWritable(img, nil)
+	if err != nil {
+		t.Fatalf("OpenWritable: %v", err)
+	}
 	p := filepath.Join(t.TempDir(), "frag.img")
-	v := formatFileVolume(t, p, 32<<20, FormatConfig{Label: "FRAG"})
 
 	holes := fragmentFreeSpace(t, v, int(v.vh.TotalBlocks)+10)
 	if holes < 128 {
@@ -460,6 +474,9 @@ func TestDarwinFragmentedForkFsck(t *testing.T) {
 		t.Fatalf("fork used %d extents, expected >%d (overflow path not exercised)", len(exts), numInlineExtents)
 	}
 	t.Logf("fragmented fork uses %d extents", len(exts))
+	if err := os.WriteFile(p, v.Bytes(), 0o644); err != nil {
+		t.Fatalf("flush image: %v", err)
+	}
 	v.Close()
 
 	dev := attachRaw(t, p, true)
