@@ -474,10 +474,14 @@ func TestDarwinFragmentedForkFsck(t *testing.T) {
 		t.Fatalf("fork used %d extents, expected >%d (overflow path not exercised)", len(exts), numInlineExtents)
 	}
 	t.Logf("fragmented fork uses %d extents", len(exts))
+	// Close first, flush after: the bytes fsck_hfs and the mount see must be the
+	// bytes Close leaves behind (Bytes stays readable once the volume is closed).
+	if err := v.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
 	if err := os.WriteFile(p, v.Bytes(), 0o644); err != nil {
 		t.Fatalf("flush image: %v", err)
 	}
-	v.Close()
 
 	dev := attachRaw(t, p, true)
 	fsckClean(t, dev)
