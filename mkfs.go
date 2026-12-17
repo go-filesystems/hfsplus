@@ -99,6 +99,10 @@ func Mkfs(sizeBytes int64, cfg FormatConfig) ([]byte, error) {
 		label = "GOTEST"
 	}
 
+	now := time.Now()
+	if cfg.Clock != nil {
+		now = cfg.Clock()
+	}
 	b := &mkfsBuilder{
 		img:           img,
 		blockSize:     uint32(bs),
@@ -106,7 +110,7 @@ func Mkfs(sizeBytes int64, cfg FormatConfig) ([]byte, error) {
 		nodeSize:      mkfsNodeSize,
 		caseSensitive: cfg.CaseSensitive,
 		label:         label,
-		now:           time.Now(),
+		now:           now,
 	}
 	if err := b.layout(); err != nil {
 		return nil, err

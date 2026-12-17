@@ -72,7 +72,7 @@ func (v *Volume) Chtimes(p string, atime, mtime time.Time) error {
 			return err
 		}
 	}
-	if c, err = encodeHFSDate("now", hfsNow()); err != nil {
+	if c, err = encodeHFSDate("now", v.stamp(hfsNow)); err != nil {
 		return err
 	}
 	parent, name, err := v.resolveParent(p)

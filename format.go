@@ -6,6 +6,7 @@ package hfsplus
 import (
 	"fmt"
 	"os"
+	"time"
 
 	filesystem "github.com/go-filesystems/interface"
 )
@@ -17,6 +18,10 @@ type FormatConfig struct {
 	// CaseSensitive requests an HFSX (case-sensitive) volume instead of plain
 	// case-insensitive HFS+.
 	CaseSensitive bool
+	// Clock stamps the volume's creation date and the root folder's dates.
+	// Nil uses the wall clock; a fixed Clock makes the image a function of its
+	// inputs (see also Volume.SetClock for the dates mutations write).
+	Clock func() time.Time
 }
 
 // Format creates a fresh, empty HFS+ (or HFSX) volume image at path of

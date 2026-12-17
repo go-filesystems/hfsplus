@@ -63,7 +63,7 @@ func (v *Volume) patchBSD(p string, mutate func(data []byte)) error {
 	if err := v.mutable(); err != nil {
 		return err
 	}
-	c, err := encodeHFSDate("now", hfsNow())
+	c, err := encodeHFSDate("now", v.stamp(hfsNow))
 	if err != nil {
 		return err
 	}
