@@ -387,7 +387,7 @@ func (t *txn) createFile(parent uint32, name string, data []byte, mode uint16, o
 			return err
 		}
 	}
-	fileRec := encodeFileRecord(cnid, timeNow(), mode, df)
+	fileRec := encodeFileRecord(cnid, t.v.stamp(timeNow), mode, df)
 	key := encodeCatalogKey(parent, name)
 	rec := assembleCatalogRecord(key, fileRec)
 	if err := t.cw.insertRecord(rec); err != nil {
@@ -484,7 +484,7 @@ func (v *Volume) MkDir(p string, perm os.FileMode) error {
 	}
 	cnid := v.nextCNID()
 	mode := uint16(sIFDIR) | uint16(perm.Perm())
-	folderRec := encodeFolderRecord(cnid, timeNow(), 0)
+	folderRec := encodeFolderRecord(cnid, v.stamp(timeNow), 0)
 	binary.BigEndian.PutUint16(folderRec[42:44], mode)
 	if v.CaseSensitive() {
 		setHasFolderCount(folderRec, 0)

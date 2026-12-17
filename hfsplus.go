@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	filesystem "github.com/go-filesystems/interface"
 )
@@ -103,6 +104,9 @@ type Volume struct {
 	// call EnableJournalWrites and keep the reason it refused in jwReason.
 	jw       *journalWriter
 	jwReason error
+	// clock, when set by SetClock, stamps every date a mutation writes; nil
+	// leaves the package's wall clock.
+	clock func() time.Time
 	// altOff is the offset of the alternate volume header (see enableWrites).
 	altOff int64
 	// touched: the flush in progress has begun writing (a failure now leaves the
