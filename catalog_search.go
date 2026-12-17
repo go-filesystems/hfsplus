@@ -46,9 +46,8 @@ func (k catalogKey) u16() []uint16 {
 
 // foldU16 maps a single UTF-16 code unit through the subset of Apple's HFS+
 // case-fold table that covers every character a real volume name or filename
-// uses. It returns 0 for code units Apple treats as IGNORABLE (skipped during
-// comparison) — critically NUL (0x0000), which is why Apple orders the private
-// "\0\0\0\0HFS+ Private Data" directory as if the NUL prefix were absent.
+// uses. Apple's table folds NUL to 0xFFFF rather than ignoring it,
+// placing the hidden HFS+ Private Data directory after ordinary names.
 // Otherwise it lower-cases ASCII A–Z, Latin-1 upper-case (À–Þ except ×), and
 // the even/odd Latin Extended-A upper-case pairs; all other units fold to
 // themselves. This reproduces Apple's FastUnicodeCompare ordering — the
@@ -57,7 +56,7 @@ func (k catalogKey) u16() []uint16 {
 func foldU16(c uint16) uint16 {
 	switch {
 	case c == 0x0000:
-		return 0 // ignorable: skipped in comparison
+		return 0xFFFF // Apple's gLatinCaseFold[0]
 	case c >= 0x0001 && c <= 0x001F:
 		return c // control chars compare as themselves (not ignorable)
 	case c >= 'A' && c <= 'Z':

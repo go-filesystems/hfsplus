@@ -184,6 +184,20 @@ func TestCompareCatalogKeyDirect(t *testing.T) {
 		t.Error("name ordering rev")
 	}
 
+	// Apple's case-fold table maps NUL to 0xFFFF, placing the hidden
+	// HFS+ Private Data directory after ordinary files within one parent.
+	private := catalogKey{parentID: 1, nameU16: []uint16{
+		0, 0, 0, 0, 'H', 'F', 'S', '+', ' ', 'P', 'r', 'i', 'v', 'a', 't', 'e',
+		' ', 'D', 'a', 't', 'a',
+	}}
+	ordinary := catalogKey{parentID: 1, name: "single.txt"}
+	if got := bt.compareCatalogKey(private, ordinary); got <= 0 {
+		t.Fatalf("private directory must sort after ordinary file, got %d", got)
+	}
+	if got := bt.compareCatalogKey(ordinary, private); got >= 0 {
+		t.Fatalf("ordinary file must sort before private directory, got %d", got)
+	}
+
 	// Binary key compare path.
 	btb := &btree{header: btHeader{KeyCompare: keyCompareBinary}}
 	ka := catalogKey{parentID: 1, nameU16: utf16.Encode([]rune("a"))}
