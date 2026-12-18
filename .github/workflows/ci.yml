@@ -273,7 +273,7 @@ jobs:
         # HFSPLUS_MEASURE (a timing test that wants a quiet machine) and
         # HFSPLUS_MOUNT_EXPERIMENT (an experiment) stay off too; with the
         # Data and Batch oracles (#101) these are the only four skips the
-        # gate accepts. The ten other TestDarwin* tests are required by name
+        # gate accepts. The thirteen other TestDarwin* tests are required by name
         # below, so renaming or deleting one turns the lane red.
         run: |
           # go test's own verdict is judged by the gate (a failed package,
@@ -300,6 +300,9 @@ jobs:
             -require TestDarwinWriteIntoAppleImage \
             -require TestDarwinWriteIntoJournaledImage \
             -require TestDarwinWriteRoundTrip \
+            -require TestDarwinXattrMutatesATreeMacOSBuilt \
+            -require TestDarwinXattrReadsWhatMacOSWrites \
+            -require TestDarwinXattrWritesWhatMacOSReads \
             -require TestDarwinJournalWriterKernelReplay \
             -require TestDarwinJournalWriterFullKernelReplay \
             -require TestDarwinJournalWriterMountedKernelReplay \
