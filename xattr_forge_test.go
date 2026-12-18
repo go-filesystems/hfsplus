@@ -179,6 +179,12 @@ func TestXattrForgedTreesAreRefusedExactly(t *testing.T) {
 			binary.BigEndian.PutUint32(r[2+kl:], 0x99)
 		}},
 	}
+	// The refusal's own words, where the generic ErrCorrupt would hide a guard
+	// that was removed (the next check would refuse the same tree).
+	msgs := map[string]string{
+		"index key too short": "attributes index key",
+		"index child missing": "attributes index child",
+	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			img := xaBase(t, true)
@@ -188,6 +194,8 @@ func TestXattrForgedTreesAreRefusedExactly(t *testing.T) {
 			before := bytes.Clone(f.img)
 			if err := mutateNoPanic(func() error { _, err := v.GetXattr("/a", "user.a"); return err }); !errors.Is(err, ErrCorrupt) {
 				t.Errorf("GetXattr = %v, want ErrCorrupt", err)
+			} else if want := msgs[c.name]; want != "" && !strings.Contains(err.Error(), want) {
+				t.Errorf("GetXattr = %v, want it to say %q", err, want)
 			}
 			if err := mutateNoPanic(func() error { _, err := v.ListXattr("/a"); return err }); !errors.Is(err, ErrCorrupt) {
 				t.Errorf("ListXattr = %v, want ErrCorrupt", err)
@@ -250,6 +258,9 @@ func TestXattrCorruptTreeHeaderIsReportedByEveryOperation(t *testing.T) {
 		"List":   func() error { _, err := v.ListXattr("/a"); return err },
 		"Set":    func() error { return v.SetXattr("/a", "user.a", []byte("1")) },
 		"Remove": func() error { return v.RemoveXattr("/a", "user.a") },
+		// The tree's own error comes before the value-size and path checks.
+		"Set too large": func() error { return v.SetXattr("/a", "user.a", make([]byte, 5000)) },
+		"Set no path":   func() error { return v.SetXattr("/nowhere", "user.a", []byte("1")) },
 	}
 	for name, op := range ops {
 		if err := mutateNoPanic(op); !errors.Is(err, v.attrsErr) {
@@ -407,6 +418,7 @@ func TestXattrSeamPropagatesEveryStep(t *testing.T) {
 	for _, s := range []string{"finderInfoKey", "recordBody"} {
 		cases = append(cases, tc{s, true, get}, tc{s, true, list})
 	}
+	cases = append(cases, tc{"readNode", true, get}, tc{"readNode", true, list}) // writers descend with the shared engine's own readers
 	for i, c := range cases {
 		t.Run(fmt.Sprintf("%d-%s", i, c.step), func(t *testing.T) {
 			v, f := xaOpen(t, xaBase(t, c.withAttrs))
@@ -454,7 +466,7 @@ func TestXattrPureDecoders(t *testing.T) {
 		{attrExtents, 71, true}, {attrExtents, 72, false},
 		{0x40, 100, true},
 	} {
-		_, err := parseAttrData(mk(c.kind, c.n))
+		err := mutateNoPanic(func() error { _, err := parseAttrData(mk(c.kind, c.n)); return err })
 		if c.corrupt != errors.Is(err, ErrCorrupt) || (!c.corrupt && err != nil) {
 			t.Errorf("parseAttrData(kind %#x, %d bytes) = %v, corrupt want %v", c.kind, c.n, err, c.corrupt)
 		}
@@ -495,8 +507,9 @@ func TestXattrPureDecoders(t *testing.T) {
 	// patchAttrFlag.
 	for _, n := range []int{0, 3} {
 		b := make([]byte, n)
-		if patchAttrFlag(b, true) {
-			t.Errorf("patchAttrFlag on %d bytes reported success", n)
+		var patched bool
+		if err := mutateNoPanic(func() error { patched = patchAttrFlag(b, true); return nil }); err != nil || patched {
+			t.Errorf("patchAttrFlag on %d bytes: reported %v, err %v", n, patched, err)
 		}
 		if !bytes.Equal(b, make([]byte, n)) {
 			t.Errorf("patchAttrFlag on %d bytes wrote", n)

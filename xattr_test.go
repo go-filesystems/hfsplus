@@ -302,7 +302,7 @@ func TestXattrDecodersRefuseMalformedRecords(t *testing.T) {
 		t.Fatalf("inline round trip: %v %v", d, err)
 	}
 	for i := range attrInlineHeader + 3 { // the pad byte after the value is optional
-		if _, err := parseAttrData(inline[:i]); !errors.Is(err, ErrCorrupt) {
+		if err := mutateNoPanic(func() error { _, err := parseAttrData(inline[:i]); return err }); !errors.Is(err, ErrCorrupt) {
 			t.Errorf("truncated data (%d) = %v", i, err)
 		}
 	}

@@ -267,7 +267,7 @@ func (t *btree) findAttrLeaf(fileID uint32) (uint32, error) {
 	}
 	for depth := 0; depth < 64; depth++ {
 		nd, err := t.readNode(cur)
-		if err != nil {
+		if err = xstep("readNode", err); err != nil {
 			return 0, err
 		}
 		if nd.desc.Kind == kindLeafNode {
@@ -443,12 +443,9 @@ func (v *Volume) readForkAttr(head attrItem, items []attrItem) ([]byte, error) {
 		}
 		add(it.data.extent)
 	}
-	if covered*bs < size {
-		return nil, fmt.Errorf("%w: fork attribute claims %d bytes, its extents cover %d", ErrCorrupt, size, covered*bs)
-	}
-	if size == 0 {
-		return []byte{}, nil
-	}
+	// fork.readAll refuses a size its extents do not cover (ErrCorrupt, "claims")
+	// and answers an empty fork with an empty non-nil slice, so neither is
+	// checked here.
 	f := &fork{vol: v, size: int64(size), extents: exts}
 	return f.readAll()
 }
