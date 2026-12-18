@@ -27,6 +27,9 @@ type specialForkIndex int
 const (
 	forkExtentsFile specialForkIndex = 1 // vh special-file slot for the extents tree
 	forkCatalogFile specialForkIndex = 2 // vh special-file slot for the catalog tree
+	// forkAttributesFile is the slot after the catalog's: the volume header holds
+	// allocation (0), extents (1), catalog (2), attributes (3), startup (4).
+	forkAttributesFile specialForkIndex = 3
 )
 
 // specialBaseOffset is the byte offset of the first special-file fork
@@ -89,6 +92,8 @@ func (v *Volume) specialFork(idx specialForkIndex) forkData {
 		return v.vh.ExtentsFile
 	case forkCatalogFile:
 		return v.vh.CatalogFile
+	case forkAttributesFile:
+		return v.vh.AttributesFile
 	default:
 		return forkData{}
 	}
@@ -102,6 +107,8 @@ func specialFileID(idx specialForkIndex) uint32 {
 		return kHFSExtentsFileID
 	case forkCatalogFile:
 		return kHFSCatalogFileID
+	case forkAttributesFile:
+		return kHFSAttributesFileID
 	default:
 		return 0
 	}

@@ -45,7 +45,12 @@ type Volume struct {
 	vh          *volumeHeader
 	catalogTree *btree
 	extentsTree *btree
-	closer      io.Closer
+	// attrsTree is the attributes B-tree (nil when the volume has none);
+	// attrsErr is why it could not be opened. Neither fails the open: only
+	// extended-attribute calls report it.
+	attrsTree *btree
+	attrsErr  error
+	closer    io.Closer
 
 	// wr is set for a writable volume.
 	wr bool
@@ -223,6 +228,16 @@ func (v *Volume) openTrees() error {
 		return err
 	}
 	v.catalogTree = bt
+	v.attrsTree, v.attrsErr = nil, nil
+	if v.vh.AttributesFile.LogicalSize > 0 {
+		af, err := newSpecialForkResolved(v, kHFSAttributesFileID, v.vh.AttributesFile)
+		if err == nil {
+			v.attrsTree, err = openBTree(af)
+		}
+		if err != nil {
+			v.attrsTree, v.attrsErr = nil, fmt.Errorf("attributes tree: %w", err)
+		}
+	}
 	return nil
 }
 
