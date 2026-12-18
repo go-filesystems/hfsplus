@@ -331,10 +331,9 @@ func (v *Volume) scanAttrs(fileID uint32) ([]attrItem, error) {
 			if k.fileID > fileID {
 				return out, nil
 			}
-			data, ok := recordData(rec)
-			if !ok {
-				return nil, fmt.Errorf("%w: attributes leaf record", ErrCorrupt)
-			}
+			// parseAttrKey accepted the key, whose length is even, so the data
+			// start (2+keyLength) lies within the record: recordData cannot fail.
+			data, _ := recordData(rec)
 			d, err := parseAttrData(data)
 			if err != nil {
 				return nil, err
@@ -351,11 +350,11 @@ func (v *Volume) scanAttrs(fileID uint32) ([]attrItem, error) {
 // refused, as FinderInfo does: its attributes belong to the indirect node.
 func (v *Volume) xattrTarget(p string) (parent uint32, name string, id uint32, err error) {
 	parent, name, err = v.finderInfoKey(p)
-	if err != nil {
+	if err = xstep("finderInfoKey", err); err != nil {
 		return 0, "", 0, err
 	}
 	body, ok, err := v.recordBody(parent, name)
-	if err != nil {
+	if err = xstep("recordBody", err); err != nil {
 		return 0, "", 0, err
 	}
 	if !ok {

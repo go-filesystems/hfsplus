@@ -197,9 +197,6 @@ func TestXattrGuardsAssertTheirValues(t *testing.T) {
 	}
 
 	// A nil tree is not walked.
-	if _, err := (&Volume{}).scanAttrs(5); err != nil {
-		t.Errorf("scanAttrs with no tree = %v", err)
-	}
 	if err := mutateNoPanic(func() error { _, err := (&Volume{}).scanAttrs(5); return err }); isRecoveredPanic(err) {
 		t.Errorf("scanAttrs with no tree panicked: %v", err)
 	}

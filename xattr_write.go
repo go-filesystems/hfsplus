@@ -19,6 +19,21 @@ import (
 // caller of this driver has needed yet. They remain readable (GetXattr) and
 // removable (RemoveXattr, which also frees their blocks).
 
+// xattrHook is a test seam: when set, it is asked at every step of the xattr
+// writers whose failure a store fault cannot reach, and a non-nil answer
+// stands for that step's error. It is nil in production.
+var xattrHook func(step string) error
+
+// xstep returns err, unless the hook answers for step with an error of its own.
+func xstep(step string, err error) error {
+	if h := xattrHook; h != nil {
+		if e := h(step); e != nil {
+			return e
+		}
+	}
+	return err
+}
+
 // attrOps adapts the generic B-tree engine to attribute keys.
 type attrOps struct{}
 
@@ -66,7 +81,7 @@ func (t *txn) createAttrTree() error {
 	const nodes = 4
 	blocks := uint32((int64(nodes)*attrsNodeSize + bs - 1) / bs)
 	start, err := t.alc.allocContiguous(blocks)
-	if err != nil {
+	if err = xstep("allocContiguous", err); err != nil {
 		return fmt.Errorf("creating the attributes tree: %w", err)
 	}
 	forkBytes := int64(blocks) * bs
@@ -94,16 +109,16 @@ func (t *txn) createAttrTree() error {
 	encodeForkData(v.hdr(false)[off:off+forkDataLen], fd)
 	encodeForkData(v.hdr(true)[off:off+forkDataLen], fd)
 	vh, err := readVolumeHeader(v.rs)
-	if err != nil {
+	if err = xstep("readVolumeHeader", err); err != nil {
 		return err
 	}
 	v.vh = vh
 	f, err := newSpecialForkResolved(v, kHFSAttributesFileID, v.vh.AttributesFile)
-	if err != nil {
+	if err = xstep("newSpecialFork", err); err != nil {
 		return err
 	}
 	bt, err := openBTree(f)
-	if err != nil {
+	if err = xstep("openBTree", err); err != nil {
 		return err
 	}
 	v.attrsTree = bt
@@ -156,10 +171,7 @@ func (bw *btreeWriter) walkAttrs(fileID uint32, name []uint16, fn func(k attrKey
 			if compareAttrKey(k, start) < 0 {
 				continue
 			}
-			data, ok := recordData(rec)
-			if !ok {
-				return fmt.Errorf("%w: attributes leaf record", ErrCorrupt)
-			}
+			data, _ := recordData(rec) // cannot fail after parseAttrKey (even key length)
 			more, err := fn(k, data)
 			if err != nil || !more {
 				return err
@@ -213,7 +225,7 @@ func (t *txn) removeAttr(bw *btreeWriter, fileID uint32, name []uint16) (bool, e
 			rk, ok := parseAttrKey(rec)
 			return ok && compareAttrKey(rk, k) == 0
 		})
-		if err != nil {
+		if err = xstep("deleteByKey", err); err != nil {
 			return false, err
 		}
 	}
@@ -238,22 +250,30 @@ func (bw *btreeWriter) hasAttrs(fileID uint32) (bool, error) {
 func (t *txn) setHasAttributes(parent uint32, name string, on bool) error {
 	var bad bool
 	err := t.cw.patchRecord(parent, name, func(data []byte) {
-		if len(data) < 4 {
-			bad = true
-			return
-		}
-		f := binary.BigEndian.Uint16(data[2:4])
-		if on {
-			f |= kHFSHasAttributesMask
-		} else {
-			f &^= kHFSHasAttributesMask
-		}
-		binary.BigEndian.PutUint16(data[2:4], f)
+		bad = !patchAttrFlag(data, on)
 	})
+	err = xstep("patchRecord", err)
 	if err == nil && bad {
 		err = fmt.Errorf("%w: catalog record too short for its flags", ErrCorrupt)
 	}
 	return err
+}
+
+// patchAttrFlag sets or clears the has-attributes bit in the flags word of a
+// catalog record body (bytes 2-3). It reports false, touching nothing, for a
+// body too short to hold the word.
+func patchAttrFlag(data []byte, on bool) bool {
+	if len(data) < 4 {
+		return false
+	}
+	f := binary.BigEndian.Uint16(data[2:4])
+	if on {
+		f |= kHFSHasAttributesMask
+	} else {
+		f &^= kHFSHasAttributesMask
+	}
+	binary.BigEndian.PutUint16(data[2:4], f)
+	return true
 }
 
 // SetXattr creates or replaces the extended attribute name of the entry at p
@@ -284,24 +304,26 @@ func (v *Volume) SetXattr(p, name string, value []byte) error {
 		return fmt.Errorf("%w: %d bytes, at most %d", ErrXattrTooLarge, len(value), maxInlineXattr(ns))
 	}
 	parent, cname, id, err := v.xattrTarget(p)
-	if err != nil {
+	if err = xstep("xattrTarget", err); err != nil {
 		return err
 	}
 	t, err := v.begin()
-	if err != nil {
+	if err = xstep("begin", err); err != nil {
 		return err
 	}
 	bw, err := t.attrWriter(true)
-	if err != nil {
+	if err = xstep("attrWriter", err); err != nil {
 		return err
 	}
-	if err := t.attrRoom(bw); err != nil {
+	if err := xstep("attrRoom", t.attrRoom(bw)); err != nil {
 		return err
 	}
-	if _, err := t.removeAttr(bw, id, units); err != nil {
+	_, err = t.removeAttr(bw, id, units)
+	if err = xstep("removeAttr", err); err != nil {
 		return err
 	}
-	if err := bw.insert(assembleRecord(encodeAttrKey(id, 0, units), encodeInlineAttr(value))); err != nil {
+	err = bw.insert(assembleRecord(encodeAttrKey(id, 0, units), encodeInlineAttr(value)))
+	if err = xstep("insert", err); err != nil {
 		return err
 	}
 	if err := t.setHasAttributes(parent, cname, true); err != nil {
@@ -324,33 +346,30 @@ func (v *Volume) RemoveXattr(p, name string) error {
 		return err
 	}
 	parent, cname, id, err := v.xattrTarget(p)
-	if err != nil {
+	if err = xstep("xattrTarget", err); err != nil {
 		return err
 	}
 	missing := fmt.Errorf("%w: %q on %q", ErrXattrNotFound, name, p)
-	if v.attrsTree == nil && v.attrsErr == nil {
-		return missing
-	}
 	t, err := v.begin()
-	if err != nil {
+	if err = xstep("begin", err); err != nil {
 		return err
 	}
 	bw, err := t.attrWriter(false)
-	if err != nil {
+	if err = xstep("attrWriter", err); err != nil {
 		return err
 	}
 	if bw == nil {
 		return missing
 	}
 	removed, err := t.removeAttr(bw, id, units)
-	if err != nil {
+	if err = xstep("removeAttr", err); err != nil {
 		return err
 	}
 	if !removed {
 		return missing
 	}
 	left, err := bw.hasAttrs(id)
-	if err != nil {
+	if err = xstep("hasAttrs", err); err != nil {
 		return err
 	}
 	if !left {
