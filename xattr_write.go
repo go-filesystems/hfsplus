@@ -1,0 +1,363 @@
+// SPDX-License-Identifier: BSD-3-Clause
+//
+// Copyright (c) 2026, the go-filesystems/hfsplus authors
+
+package hfsplus
+
+import (
+	"encoding/binary"
+	"fmt"
+)
+
+// The write side of extended attributes (issue #90): inline values only.
+//
+// SetXattr stores a value of up to maxInlineXattr(nodeSize) bytes (3802 on the
+// 8192-byte nodes macOS and this driver create) as an inline 0x10 record. A
+// longer value is refused with ErrXattrTooLarge BEFORE anything is staged:
+// macOS keeps those in a fork of allocation blocks (0x20 + 0x30 records), and
+// writing one means allocating, filling and journalling data blocks that no
+// caller of this driver has needed yet. They remain readable (GetXattr) and
+// removable (RemoveXattr, which also frees their blocks).
+
+// attrOps adapts the generic B-tree engine to attribute keys.
+type attrOps struct{}
+
+func (attrOps) compareRecords(a, b []byte) int {
+	ka, oka := parseAttrKey(a)
+	kb, okb := parseAttrKey(b)
+	if !oka || !okb {
+		return 0
+	}
+	return compareAttrKey(ka, kb)
+}
+
+func (attrOps) indexRecord(firstKey []byte, child uint32) []byte {
+	return indexRecordFor(firstKey, child)
+}
+
+// attrWriter returns the writer of the attributes tree. With create set, a
+// volume that has none gets one; without it, nil comes back for such a volume.
+func (t *txn) attrWriter(create bool) (*btreeWriter, error) {
+	v := t.v
+	if v.attrsErr != nil {
+		return nil, v.attrsErr
+	}
+	if v.attrsTree == nil {
+		if !create {
+			return nil, nil
+		}
+		if err := t.createAttrTree(); err != nil {
+			return nil, err
+		}
+	}
+	if v.attrsTree.header.NodeSize < 4096 {
+		return nil, fmt.Errorf("%w: attributes tree with %d-byte nodes (TN1150 requires at least 4096)", ErrUnsupported, v.attrsTree.header.NodeSize)
+	}
+	return v.newBTreeWriter(v.attrsTree, forkAttributesFile, attrOps{}, t.alc)
+}
+
+// createAttrTree gives a volume its attributes B-tree: a fork of four nodes'
+// worth of blocks, an empty header node (node 0 in use, nothing else), and the
+// fork descriptor in both volume headers. The geometry is macOS's: 8192-byte
+// nodes, maxKeyLength 266, BigKeys|VariableIndexKeys, binary key compare.
+func (t *txn) createAttrTree() error {
+	v := t.v
+	bs := int64(v.vh.BlockSize)
+	const nodes = 4
+	blocks := uint32((int64(nodes)*attrsNodeSize + bs - 1) / bs)
+	start, err := t.alc.allocContiguous(blocks)
+	if err != nil {
+		return fmt.Errorf("creating the attributes tree: %w", err)
+	}
+	forkBytes := int64(blocks) * bs
+	total := uint32(forkBytes / attrsNodeSize)
+	base := int64(start) * bs
+	for n := uint32(0); n < total; n++ {
+		b, err := v.region(base+int64(n)*attrsNodeSize, attrsNodeSize)
+		if err != nil {
+			return err
+		}
+		clear(b)
+		if n == 0 {
+			(&mkfsBuilder{blockSize: uint32(forkBytes)}).writeBTHeaderNode(b, extentsTreeParams{
+				nodeSize:     attrsNodeSize,
+				totalNodes:   total,
+				maxKeyLength: attrKeyFixed - 2 + 2*maxXattrNameUnits,
+				attributes:   0x6, // kBTBigKeysMask | kBTVariableIndexKeysMask
+				usedNodes:    1,
+			})
+		}
+	}
+	fd := forkData{LogicalSize: uint64(forkBytes), ClumpSize: uint32(forkBytes), TotalBlocks: blocks}
+	fd.Extents[0] = extentDescriptor{StartBlock: start, BlockCount: blocks}
+	off := specialBaseOffset + int(forkAttributesFile)*forkDataLen
+	encodeForkData(v.hdr(false)[off:off+forkDataLen], fd)
+	encodeForkData(v.hdr(true)[off:off+forkDataLen], fd)
+	vh, err := readVolumeHeader(v.rs)
+	if err != nil {
+		return err
+	}
+	v.vh = vh
+	f, err := newSpecialForkResolved(v, kHFSAttributesFileID, v.vh.AttributesFile)
+	if err != nil {
+		return err
+	}
+	bt, err := openBTree(f)
+	if err != nil {
+		return err
+	}
+	v.attrsTree = bt
+	return nil
+}
+
+// attrRoom refuses with ErrNoSpace, before anything is staged, an insert whose
+// node splits and fork growth the free blocks cannot hold (the same bound
+// roomFor applies to the catalog, from the same engine).
+func (t *txn) attrRoom(bw *btreeWriter) error {
+	need := btreeInsertNodes(bw.treeDepth())
+	blocks, usable := growForkClump(bw)
+	g := growsFor(need, bw.freeNodes(), usable)
+	if g == 0 {
+		return nil
+	}
+	// A grown fork may spill past eight extents into the extents tree: leave a
+	// clump of that tree's growth as margin.
+	extBlocks, _ := growForkClump(t.ew.bw)
+	want := uint64(g)*uint64(blocks) + uint64(extBlocks)
+	if free := uint64(t.alc.free); want > free {
+		return fmt.Errorf("%w: attribute needs %d blocks of B-tree growth, %d free", ErrNoSpace, want, free)
+	}
+	return nil
+}
+
+// walkAttrs calls fn for each leaf record from the first one not ordered before
+// (fileID, name, 0), in key order, until fn returns false or the tree ends.
+func (bw *btreeWriter) walkAttrs(fileID uint32, name []uint16, fn func(k attrKey, data []byte) (bool, error)) error {
+	if bw.rootNode() == 0 {
+		return nil
+	}
+	start := attrKey{fileID: fileID, name: name}
+	path, _, err := bw.descend(assembleProbe(encodeAttrKey(fileID, 0, name)))
+	if err != nil {
+		return err
+	}
+	leaf := path[len(path)-1]
+	var steps leafWalk
+	for leaf != 0 {
+		en, err := bw.loadNode(leaf)
+		if err != nil {
+			return err
+		}
+		for _, rec := range en.records {
+			k, ok := parseAttrKey(rec)
+			if !ok {
+				return fmt.Errorf("%w: attributes leaf key", ErrCorrupt)
+			}
+			if compareAttrKey(k, start) < 0 {
+				continue
+			}
+			data, ok := recordData(rec)
+			if !ok {
+				return fmt.Errorf("%w: attributes leaf record", ErrCorrupt)
+			}
+			more, err := fn(k, data)
+			if err != nil || !more {
+				return err
+			}
+		}
+		leaf = leafStep(bw.tree, leaf, en.desc.FLink, &steps)
+	}
+	return steps.err
+}
+
+// removeAttr deletes every record of attribute (fileID, name): the attribute
+// record and, for a fork-data one, its extents records, whose blocks it frees.
+// It reports whether the attribute existed.
+func (t *txn) removeAttr(bw *btreeWriter, fileID uint32, name []uint16) (bool, error) {
+	var keys []attrKey
+	var freed []extentDescriptor
+	err := bw.walkAttrs(fileID, name, func(k attrKey, data []byte) (bool, error) {
+		if k.fileID != fileID || compareUnits(k.name, name) != 0 {
+			return false, nil
+		}
+		d, err := parseAttrData(data)
+		if err != nil {
+			return false, err
+		}
+		keys = append(keys, k)
+		switch d.kind {
+		case attrForkData:
+			for _, e := range d.fork.Extents {
+				if e.BlockCount != 0 {
+					freed = append(freed, e)
+				}
+			}
+		case attrExtents:
+			freed = append(freed, d.extent...)
+		}
+		return true, nil
+	})
+	if err != nil || len(keys) == 0 {
+		return false, err
+	}
+	// Check every extent before touching anything: a hostile record must not
+	// free blocks outside the volume.
+	for _, e := range freed {
+		if uint64(e.StartBlock)+uint64(e.BlockCount) > uint64(t.alc.bits) {
+			return false, fmt.Errorf("%w: attribute extent [%d,+%d) lies outside the volume", ErrCorrupt, e.StartBlock, e.BlockCount)
+		}
+	}
+	for _, k := range keys {
+		k := k
+		err := bw.deleteByKey(encodeAttrKey(k.fileID, k.startBlock, k.name), func(rec []byte) bool {
+			rk, ok := parseAttrKey(rec)
+			return ok && compareAttrKey(rk, k) == 0
+		})
+		if err != nil {
+			return false, err
+		}
+	}
+	for _, e := range freed {
+		t.alc.freeRun(e.StartBlock, e.BlockCount)
+	}
+	return true, nil
+}
+
+// hasAttrs reports whether fileID still has any record.
+func (bw *btreeWriter) hasAttrs(fileID uint32) (bool, error) {
+	found := false
+	err := bw.walkAttrs(fileID, nil, func(k attrKey, _ []byte) (bool, error) {
+		found = k.fileID == fileID
+		return false, nil
+	})
+	return found, err
+}
+
+// setHasAttributes sets or clears kHFSHasAttributesMask in the catalog record
+// keyed (parent, name). The record keeps its length, so it is patched in place.
+func (t *txn) setHasAttributes(parent uint32, name string, on bool) error {
+	var bad bool
+	err := t.cw.patchRecord(parent, name, func(data []byte) {
+		if len(data) < 4 {
+			bad = true
+			return
+		}
+		f := binary.BigEndian.Uint16(data[2:4])
+		if on {
+			f |= kHFSHasAttributesMask
+		} else {
+			f &^= kHFSHasAttributesMask
+		}
+		binary.BigEndian.PutUint16(data[2:4], f)
+	})
+	if err == nil && bad {
+		err = fmt.Errorf("%w: catalog record too short for its flags", ErrCorrupt)
+	}
+	return err
+}
+
+// SetXattr creates or replaces the extended attribute name of the entry at p
+// ("/" is the volume root) with value. The attributes B-tree is created on the
+// first call for a volume that has none, and the catalog record gets the
+// has-attributes flag.
+//
+// Only inline values are written: one longer than maxInlineXattr (3802 bytes on
+// a tree with 8192-byte nodes) is refused with ErrXattrTooLarge. A name must be
+// non-empty valid UTF-8 of at most 127 UTF-16 units (ErrXattrName). A value may
+// be empty.
+func (v *Volume) SetXattr(p, name string, value []byte) error {
+	if err := v.mutable(); err != nil {
+		return err
+	}
+	units, err := xattrNameUnits(name)
+	if err != nil {
+		return err
+	}
+	if v.attrsErr != nil {
+		return v.attrsErr
+	}
+	ns := attrsNodeSize
+	if v.attrsTree != nil {
+		ns = int(v.attrsTree.header.NodeSize)
+	}
+	if len(value) > maxInlineXattr(ns) {
+		return fmt.Errorf("%w: %d bytes, at most %d", ErrXattrTooLarge, len(value), maxInlineXattr(ns))
+	}
+	parent, cname, id, err := v.xattrTarget(p)
+	if err != nil {
+		return err
+	}
+	t, err := v.begin()
+	if err != nil {
+		return err
+	}
+	bw, err := t.attrWriter(true)
+	if err != nil {
+		return err
+	}
+	if err := t.attrRoom(bw); err != nil {
+		return err
+	}
+	if _, err := t.removeAttr(bw, id, units); err != nil {
+		return err
+	}
+	if err := bw.insert(assembleRecord(encodeAttrKey(id, 0, units), encodeInlineAttr(value))); err != nil {
+		return err
+	}
+	if err := t.setHasAttributes(parent, cname, true); err != nil {
+		return err
+	}
+	v.bumpWriteCount()
+	return t.commit()
+}
+
+// RemoveXattr deletes the extended attribute name of the entry at p. A
+// fork-data attribute's blocks are freed with it. A missing attribute is
+// ErrXattrNotFound. When the last attribute goes the has-attributes flag is
+// cleared; the (empty) attributes tree stays, as it does on macOS.
+func (v *Volume) RemoveXattr(p, name string) error {
+	if err := v.mutable(); err != nil {
+		return err
+	}
+	units, err := xattrNameUnits(name)
+	if err != nil {
+		return err
+	}
+	parent, cname, id, err := v.xattrTarget(p)
+	if err != nil {
+		return err
+	}
+	missing := fmt.Errorf("%w: %q on %q", ErrXattrNotFound, name, p)
+	if v.attrsTree == nil && v.attrsErr == nil {
+		return missing
+	}
+	t, err := v.begin()
+	if err != nil {
+		return err
+	}
+	bw, err := t.attrWriter(false)
+	if err != nil {
+		return err
+	}
+	if bw == nil {
+		return missing
+	}
+	removed, err := t.removeAttr(bw, id, units)
+	if err != nil {
+		return err
+	}
+	if !removed {
+		return missing
+	}
+	left, err := bw.hasAttrs(id)
+	if err != nil {
+		return err
+	}
+	if !left {
+		if err := t.setHasAttributes(parent, cname, false); err != nil {
+			return err
+		}
+	}
+	v.bumpWriteCount()
+	return t.commit()
+}
