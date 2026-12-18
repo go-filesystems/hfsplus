@@ -5,6 +5,7 @@
 package hfsplus
 
 import (
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -142,11 +143,8 @@ func encodeAttrKey(fileID, startBlock uint32, name []uint16) []byte {
 // compareUnits orders two names as sequences of UTF-16 code units.
 func compareUnits(a, b []uint16) int {
 	for i := 0; i < len(a) && i < len(b); i++ {
-		if a[i] != b[i] {
-			if a[i] < b[i] {
-				return -1
-			}
-			return 1
+		if c := cmp.Compare(a[i], b[i]); c != 0 {
+			return c
 		}
 	}
 	switch {
