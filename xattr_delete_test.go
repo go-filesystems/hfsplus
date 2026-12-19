@@ -68,7 +68,7 @@ func TestXattrDeleteFileFaultLeavesTheImageUntouched(t *testing.T) {
 // A volume with no attributes tree deletes files without creating one.
 func TestXattrDeleteWithoutATreeCreatesNone(t *testing.T) {
 	v, _ := xaOpen(t, xaBase(t, false))
-	if err := v.DeleteFile("/a"); err != nil {
+	if err := mutateNoPanic(func() error { return v.DeleteFile("/a") }); err != nil {
 		t.Fatal(err)
 	}
 	if v.attrsTree != nil {
@@ -152,5 +152,44 @@ func TestXattrOverwriteLeavesNoOrphans(t *testing.T) {
 	}
 	if items, err := v.scanAttrs(id); err != nil || len(items) != 0 {
 		t.Errorf("%d attribute records left for the replaced CNID, %v", len(items), err)
+	}
+}
+
+func TestXattrDeleteDirFaultLeavesTheImageUntouched(t *testing.T) {
+	v, f := xaOpen(t, xaBase(t, true))
+	if err := v.MkDir("/d", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.SetXattr("/d", "user.d", []byte("1")); err != nil {
+		t.Fatal(err)
+	}
+	before := bytes.Clone(f.img)
+	xattrHook = func(step string) error {
+		if step == "attrWriterDelete" {
+			return errSeam
+		}
+		return nil
+	}
+	t.Cleanup(func() { xattrHook = nil })
+	err := mutateNoPanic(func() error { return v.DeleteDir("/d") })
+	xattrHook = nil
+	if !errors.Is(err, errSeam) {
+		t.Fatalf("DeleteDir = %v, want the injected error", err)
+	}
+	if !bytes.Equal(before, f.img) {
+		t.Error("a failed delete changed the image")
+	}
+}
+
+func TestXattrDeleteDirWithoutATreeSucceeds(t *testing.T) {
+	v, _ := xaOpen(t, xaBase(t, false))
+	if err := v.MkDir("/d", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := mutateNoPanic(func() error { return v.DeleteDir("/d") }); err != nil {
+		t.Fatal(err)
+	}
+	if v.attrsTree != nil {
+		t.Error("deleting created an attributes tree")
 	}
 }
