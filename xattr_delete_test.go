@@ -210,3 +210,38 @@ func TestXattrDeleteDirWithoutATreeSucceeds(t *testing.T) {
 		t.Error("deleting created an attributes tree")
 	}
 }
+
+// overlapsSpecial is an interval test: touching extents do not overlap, one
+// shared block on either side does.
+func TestXattrOverlapsSpecialEdges(t *testing.T) {
+	v, _ := xaOpen(t, xaBase(t, false))
+	for _, f := range []*forkData{&v.vh.AllocationFile, &v.vh.ExtentsFile, &v.vh.CatalogFile, &v.vh.AttributesFile, &v.vh.StartupFile} {
+		for i := range f.Extents {
+			f.Extents[i] = extentDescriptor{}
+		}
+	}
+	v.vh.CatalogFile.Extents[0] = extentDescriptor{StartBlock: 100, BlockCount: 10} // blocks 100..109
+	for _, c := range []struct {
+		name string
+		e    extentDescriptor
+		want bool
+	}{
+		{"starts where it ends", extentDescriptor{StartBlock: 110, BlockCount: 5}, false},
+		{"starts one block inside its end", extentDescriptor{StartBlock: 109, BlockCount: 5}, true},
+		{"ends where it starts", extentDescriptor{StartBlock: 95, BlockCount: 5}, false},
+		{"ends one block inside its start", extentDescriptor{StartBlock: 95, BlockCount: 6}, true},
+		{"inside", extentDescriptor{StartBlock: 102, BlockCount: 2}, true},
+		{"around", extentDescriptor{StartBlock: 90, BlockCount: 40}, true},
+		{"far below", extentDescriptor{StartBlock: 1, BlockCount: 5}, false},
+		{"far above", extentDescriptor{StartBlock: 500, BlockCount: 5}, false},
+	} {
+		if got := v.overlapsSpecial(c.e); got != c.want {
+			t.Errorf("%s: overlapsSpecial(%v) = %v, want %v", c.name, c.e, got, c.want)
+		}
+	}
+	// An unused (zero-count) extent slot never overlaps anything.
+	v.vh.CatalogFile.Extents[1] = extentDescriptor{StartBlock: 300}
+	if v.overlapsSpecial(extentDescriptor{StartBlock: 300, BlockCount: 1}) {
+		t.Error("an empty extent slot overlapped")
+	}
+}
