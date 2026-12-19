@@ -203,6 +203,9 @@ func (t *txn) removeAllAttrs(fileID uint32) error {
 	if err = xstep("attrWriterDelete", err); err != nil || bw == nil {
 		return err
 	}
+	if err := xstep("attrDeleteWalk", nil); err != nil {
+		return err
+	}
 	_, err = t.removeAttrs(bw, fileID, nil, true)
 	return err
 }
