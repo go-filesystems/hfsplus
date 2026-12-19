@@ -300,6 +300,8 @@ jobs:
             -require TestDarwinWriteIntoAppleImage \
             -require TestDarwinWriteIntoJournaledImage \
             -require TestDarwinWriteRoundTrip \
+            -require TestDarwinXattrDeleteLeavesNoOrphans \
+            -require TestDarwinXattrLongMultiByteName \
             -require TestDarwinXattrMutatesATreeMacOSBuilt \
             -require TestDarwinXattrReadsWhatMacOSWrites \
             -require TestDarwinXattrWritesWhatMacOSReads \

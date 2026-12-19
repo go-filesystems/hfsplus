@@ -57,18 +57,25 @@ func (t *txn) attrWriter(create bool) (*btreeWriter, error) {
 	if v.attrsErr != nil {
 		return nil, v.attrsErr
 	}
-	if v.attrsTree == nil {
+	// A tree this transaction creates is private to it until the commit reparses
+	// the volume: readers must not see a tree that may never be written.
+	tree := v.attrsTree
+	if tree == nil {
+		tree = t.attrs
+	}
+	if tree == nil {
 		if !create {
 			return nil, nil
 		}
 		if err := t.createAttrTree(); err != nil {
 			return nil, err
 		}
+		tree = t.attrs
 	}
-	if v.attrsTree.header.NodeSize < 4096 {
-		return nil, fmt.Errorf("%w: attributes tree with %d-byte nodes (TN1150 requires at least 4096)", ErrUnsupported, v.attrsTree.header.NodeSize)
+	if tree.header.NodeSize < 4096 {
+		return nil, fmt.Errorf("%w: attributes tree with %d-byte nodes (TN1150 requires at least 4096)", ErrUnsupported, tree.header.NodeSize)
 	}
-	return v.newBTreeWriter(v.attrsTree, forkAttributesFile, attrOps{}, t.alc)
+	return v.newBTreeWriter(tree, forkAttributesFile, attrOps{}, t.alc)
 }
 
 // createAttrTree gives a volume its attributes B-tree: a fork of four nodes'
@@ -121,7 +128,7 @@ func (t *txn) createAttrTree() error {
 	if err = xstep("openBTree", err); err != nil {
 		return err
 	}
-	v.attrsTree = bt
+	t.attrs = bt
 	return nil
 }
 
@@ -186,10 +193,40 @@ func (bw *btreeWriter) walkAttrs(fileID uint32, name []uint16, fn func(k attrKey
 // record and, for a fork-data one, its extents records, whose blocks it frees.
 // It reports whether the attribute existed.
 func (t *txn) removeAttr(bw *btreeWriter, fileID uint32, name []uint16) (bool, error) {
+	return t.removeAttrs(bw, fileID, name, false)
+}
+
+// removeAllAttrs deletes every attribute record of fileID, as removeAttr does
+// for one name. A deleted file or folder must leave none behind.
+func (t *txn) removeAllAttrs(fileID uint32) error {
+	bw, err := t.attrWriter(false)
+	if err = xstep("attrWriterDelete", err); err != nil || bw == nil {
+		return err
+	}
+	_, err = t.removeAttrs(bw, fileID, nil, true)
+	return err
+}
+
+// overlapsSpecial reports whether e touches an extent of the allocation,
+// extents, catalog, attributes or startup file named in the volume header.
+func (v *Volume) overlapsSpecial(e extentDescriptor) bool {
+	for _, f := range []*forkData{&v.vh.AllocationFile, &v.vh.ExtentsFile, &v.vh.CatalogFile, &v.vh.AttributesFile, &v.vh.StartupFile} {
+		for _, s := range f.Extents {
+			if s.BlockCount != 0 &&
+				uint64(e.StartBlock) < uint64(s.StartBlock)+uint64(s.BlockCount) &&
+				uint64(s.StartBlock) < uint64(e.StartBlock)+uint64(e.BlockCount) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (t *txn) removeAttrs(bw *btreeWriter, fileID uint32, name []uint16, all bool) (bool, error) {
 	var keys []attrKey
 	var freed []extentDescriptor
 	err := bw.walkAttrs(fileID, name, func(k attrKey, data []byte) (bool, error) {
-		if k.fileID != fileID || compareUnits(k.name, name) != 0 {
+		if k.fileID != fileID || (!all && compareUnits(k.name, name) != 0) {
 			return false, nil
 		}
 		d, err := parseAttrData(data)
@@ -217,6 +254,9 @@ func (t *txn) removeAttr(bw *btreeWriter, fileID uint32, name []uint16) (bool, e
 	for _, e := range freed {
 		if uint64(e.StartBlock)+uint64(e.BlockCount) > uint64(t.alc.bits) {
 			return false, fmt.Errorf("%w: attribute extent [%d,+%d) lies outside the volume", ErrCorrupt, e.StartBlock, e.BlockCount)
+		}
+		if t.v.overlapsSpecial(e) {
+			return false, fmt.Errorf("%w: attribute extent [%d,+%d) overlaps a system file", ErrCorrupt, e.StartBlock, e.BlockCount)
 		}
 	}
 	for _, k := range keys {
@@ -283,7 +323,7 @@ func patchAttrFlag(data []byte, on bool) bool {
 //
 // Only inline values are written: one longer than maxInlineXattr (3802 bytes on
 // a tree with 8192-byte nodes) is refused with ErrXattrTooLarge. A name must be
-// non-empty valid UTF-8 of at most 127 UTF-16 units (ErrXattrName). A value may
+// non-empty valid UTF-8 without NUL, of at most 127 bytes (ErrXattrName). A value may
 // be empty.
 func (v *Volume) SetXattr(p, name string, value []byte) error {
 	if err := v.mutable(); err != nil {

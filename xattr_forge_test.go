@@ -321,12 +321,25 @@ func TestXattrNames(t *testing.T) {
 	if got, err := v.GetXattr("/a", long); err != nil || string(got) != "v" {
 		t.Errorf("127-unit name read back: %q, %v", got, err)
 	}
-	// 63 astral runes + one ASCII = 127 units; 64 astral runes = 128 units.
-	ok127 := strings.Repeat("\U0001F600", 63) + "a"
-	if err := v.SetXattr("/a", ok127, nil); err != nil {
-		t.Errorf("127 UTF-16 units over 64 runes: %v", err)
+	// The bound is 127 UTF-8 BYTES (macOS XATTR_MAXNAMELEN), not UTF-16 units.
+	for _, ok127 := range []string{
+		strings.Repeat("\U0001F600", 31) + "abc", // 4*31+3 = 127 bytes
+		strings.Repeat("é", 63) + "a",            // 2*63+1 = 127 bytes
+	} {
+		if len(ok127) != 127 {
+			t.Fatalf("fixture is %d bytes", len(ok127))
+		}
+		if err := v.SetXattr("/a", ok127, nil); err != nil {
+			t.Errorf("127-byte name: %v", err)
+		}
 	}
-	for _, bad := range []string{"", "\xff", strings.Repeat("a", 128), strings.Repeat("\U0001F600", 64)} {
+	for _, bad := range []string{
+		"", "\xff", strings.Repeat("a", 128), strings.Repeat("\U0001F600", 64),
+		strings.Repeat("é", 64),                   // 128 bytes, 64 units
+		strings.Repeat("é", 127),                  // the reviewer's probe: 254 bytes
+		strings.Repeat("\U0001F600", 31) + "abcd", // 128 bytes
+		"user.a\x00b", "\x00",
+	} {
 		for op, fn := range map[string]func() error{
 			"Get":    func() error { _, err := v.GetXattr("/a", bad); return err },
 			"Set":    func() error { return v.SetXattr("/a", bad, nil) },

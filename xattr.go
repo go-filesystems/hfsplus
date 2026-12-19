@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -48,6 +49,9 @@ const (
 
 	// maxXattrNameUnits is XATTR_MAXNAMELEN: the longest name, in UTF-16 units.
 	maxXattrNameUnits = 127
+	// maxXattrNameBytes is the same limit as macOS applies it, to the UTF-8 form
+	// (so a name within it is always within maxXattrNameUnits).
+	maxXattrNameBytes = 127
 
 	// attrKeyFixed is the key bytes that do not depend on the name: keyLength
 	// itself plus pad, fileID, startBlock and nameLen.
@@ -239,14 +243,15 @@ func encodeInlineAttr(value []byte) []byte {
 
 // xattrNameUnits validates a name and returns its UTF-16 code units.
 func xattrNameUnits(name string) ([]uint16, error) {
-	if name == "" || !utf8.ValidString(name) {
+	if name == "" || !utf8.ValidString(name) || strings.IndexByte(name, 0) >= 0 {
 		return nil, fmt.Errorf("%w: %q", ErrXattrName, name)
 	}
-	u := utf16.Encode([]rune(name))
-	if len(u) > maxXattrNameUnits {
-		return nil, fmt.Errorf("%w: %d UTF-16 units, at most %d", ErrXattrName, len(u), maxXattrNameUnits)
+	// macOS bounds the UTF-8 form (XATTR_MAXNAMELEN); fsck_hfs and getxattr
+	// refuse a longer one even when its UTF-16 form is within 127 units.
+	if len(name) > maxXattrNameBytes {
+		return nil, fmt.Errorf("%w: %d UTF-8 bytes, at most %d", ErrXattrName, len(name), maxXattrNameBytes)
 	}
-	return u, nil
+	return utf16.Encode([]rune(name)), nil
 }
 
 // attrItem is one record of the attributes tree.
