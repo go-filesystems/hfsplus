@@ -46,8 +46,10 @@ type Volume struct {
 	catalogTree *btree
 	extentsTree *btree
 	// attrsTree is the attributes B-tree (nil when the volume has none);
-	// attrsErr is why it could not be opened. Neither fails the open: only
-	// extended-attribute calls report it.
+	// attrsErr is why it could not be opened. Neither fails the open: the
+	// extended-attribute calls report it, and so does every call that must
+	// update or delete attribute records (DeleteFile, DeleteDir). An overwrite
+	// or a Truncate keeps the records and never reads the tree.
 	attrsTree *btree
 	attrsErr  error
 	closer    io.Closer

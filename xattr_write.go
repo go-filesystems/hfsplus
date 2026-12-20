@@ -210,9 +210,67 @@ func (t *txn) removeAllAttrs(fileID uint32) error {
 	return err
 }
 
-// overlapsSpecial reports whether e touches an extent of the allocation,
-// extents, catalog, attributes or startup file named in the volume header.
+// The CNIDs of the system files (TN1150, "Catalog File ID Numbers"): the ones
+// whose forks may continue in the extents-overflow tree.
+var systemFileIDs = [...]uint32{3, 4, 5, 6, 7, 8}
+
+// overlapsReserved reports whether e touches blocks that no attribute may own:
+// everything overlapsSpecial names, plus the system files' continuation extents
+// in the extents-overflow tree (a fragmented catalog or attributes file keeps
+// only its first eight runs in the volume header). A damaged extents tree is an
+// error, not "no overlap".
+//
+// Blocks owned by ordinary files are NOT checked: that would need a walk of the
+// whole catalog and of the overflow tree (O(files) per removal), and the
+// allocation bitmap cannot tell whose a block is. An attribute extent that sits
+// on a user file's blocks is a crafted volume; removing it frees blocks the bitmap
+// already counts as used, which the next fsck_hfs reports.
+func (v *Volume) overlapsReserved(e extentDescriptor) (bool, error) {
+	if v.overlapsSpecial(e) {
+		return true, nil
+	}
+	if v.extentsTree == nil {
+		return false, nil
+	}
+	for _, id := range systemFileIDs {
+		more, err := v.extentsTree.overflowExtents(id, forkTypeData, 0)
+		if err != nil {
+			return false, err
+		}
+		for _, s := range more {
+			if overlap(e, s) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// overlap reports whether two block ranges share a block.
+func overlap(a, b extentDescriptor) bool {
+	return a.BlockCount != 0 && b.BlockCount != 0 &&
+		uint64(a.StartBlock) < uint64(b.StartBlock)+uint64(b.BlockCount) &&
+		uint64(b.StartBlock) < uint64(a.StartBlock)+uint64(a.BlockCount)
+}
+
+// overlapsSpecial reports whether e touches the volume-header blocks (the boot
+// blocks and the header at the start, the alternate header at the end) or an
+// extent of the allocation, extents, catalog, attributes or startup file named
+// in the volume header.
 func (v *Volume) overlapsSpecial(e extentDescriptor) bool {
+	if bs := uint64(v.vh.BlockSize); bs != 0 {
+		// Bytes [0, 1536): two boot blocks and the volume header.
+		head := extentDescriptor{StartBlock: 0, BlockCount: uint32((1536 + bs - 1) / bs)}
+		// The alternate header is the second-to-last 512-byte sector: the last
+		// 1024 bytes of the volume are reserved.
+		tail := uint32((1024 + bs - 1) / bs)
+		if overlap(e, head) {
+			return true
+		}
+		if v.vh.TotalBlocks >= tail && overlap(e, extentDescriptor{StartBlock: v.vh.TotalBlocks - tail, BlockCount: tail}) {
+			return true
+		}
+	}
 	for _, f := range []*forkData{&v.vh.AllocationFile, &v.vh.ExtentsFile, &v.vh.CatalogFile, &v.vh.AttributesFile, &v.vh.StartupFile} {
 		for _, s := range f.Extents {
 			if s.BlockCount != 0 &&
@@ -258,7 +316,11 @@ func (t *txn) removeAttrs(bw *btreeWriter, fileID uint32, name []uint16, all boo
 		if uint64(e.StartBlock)+uint64(e.BlockCount) > uint64(t.alc.bits) {
 			return false, fmt.Errorf("%w: attribute extent [%d,+%d) lies outside the volume", ErrCorrupt, e.StartBlock, e.BlockCount)
 		}
-		if t.v.overlapsSpecial(e) {
+		hit, err := t.v.overlapsReserved(e)
+		if err != nil {
+			return false, err
+		}
+		if hit {
 			return false, fmt.Errorf("%w: attribute extent [%d,+%d) overlaps a system file", ErrCorrupt, e.StartBlock, e.BlockCount)
 		}
 	}
@@ -328,7 +390,7 @@ func patchAttrFlag(data []byte, on bool) bool {
 // a tree with 8192-byte nodes) is refused with ErrXattrTooLarge. A name must be
 // non-empty valid UTF-8 without NUL, of at most 127 bytes (ErrXattrName). A value may
 // be empty.
-func (v *Volume) SetXattr(p, name string, value []byte) error {
+func (v *Volume) SetXattr(p, name string, value []byte) (err error) {
 	if err := v.mutable(); err != nil {
 		return err
 	}
@@ -354,6 +416,7 @@ func (v *Volume) SetXattr(p, name string, value []byte) error {
 	if err = xstep("begin", err); err != nil {
 		return err
 	}
+	defer v.abortOnErr(&err)
 	bw, err := t.attrWriter(true)
 	if err = xstep("attrWriter", err); err != nil {
 		return err
@@ -380,7 +443,7 @@ func (v *Volume) SetXattr(p, name string, value []byte) error {
 // fork-data attribute's blocks are freed with it. A missing attribute is
 // ErrXattrNotFound. When the last attribute goes the has-attributes flag is
 // cleared; the (empty) attributes tree stays, as it does on macOS.
-func (v *Volume) RemoveXattr(p, name string) error {
+func (v *Volume) RemoveXattr(p, name string) (err error) {
 	if err := v.mutable(); err != nil {
 		return err
 	}
@@ -397,6 +460,7 @@ func (v *Volume) RemoveXattr(p, name string) error {
 	if err = xstep("begin", err); err != nil {
 		return err
 	}
+	defer v.abortOnErr(&err)
 	bw, err := t.attrWriter(false)
 	if err = xstep("attrWriter", err); err != nil {
 		return err

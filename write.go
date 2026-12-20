@@ -334,10 +334,21 @@ func (v *Volume) freeBlocks() (uint32, error) {
 	return v.vh.FreeBlocks, nil
 }
 
+// abortOnErr is deferred right after begin() by a mutator with a named error
+// result: a refusal before commit drops the staged edits at once, so the handle
+// never serves them (review of PR #111, finding B). A commit that failed has
+// already discarded its edits and cleared extentsWriter, so it is not repeated.
+func (v *Volume) abortOnErr(err *error) {
+	if *err != nil && (len(v.regions) > 0 || v.werr != nil || v.extentsWriter != nil) {
+		v.abort()
+	}
+}
+
 // abort drops every uncommitted edit and re-reads the volume as it is on disk,
 // so a refused mutation leaves nothing half-applied for the next reader.
 func (v *Volume) abort() {
 	v.discard()
+	v.extentsWriter = nil
 	v.reconciled = false
 	if err := v.reopen(); err != nil {
 		v.failed = err
@@ -357,11 +368,21 @@ func (t *txn) createFile(parent uint32, name string, data []byte, mode uint16, o
 	v := t.v
 	bs := int64(v.vh.BlockSize)
 	nblocks := uint32((int64(len(data)) + bs - 1) / bs)
-	cnid := v.nextCNID()
+	// A replacement keeps the CNID of the file it replaces: the extended
+	// attributes are keyed by CNID, and macOS keeps them across a truncate or an
+	// overwrite (issue #90). Keeping the id leaves the attributes tree untouched,
+	// so even a damaged tree cannot refuse the replacement.
+	var cnid uint32
+	if old != nil {
+		cnid = old.fileID
+	} else {
+		cnid = v.nextCNID()
+	}
 	var df forkData
 	df.LogicalSize = uint64(len(data))
 	df.ClumpSize = v.vh.BlockSize
 	df.TotalBlocks = nblocks
+	var spill []extentDescriptor
 	if nblocks > 0 {
 		runs, err := t.alc.allocData(nblocks)
 		if err != nil {
@@ -375,22 +396,27 @@ func (t *txn) createFile(parent uint32, name string, data []byte, mode uint16, o
 		for i := 0; i < numInlineExtents && i < len(runs); i++ {
 			df.Extents[i] = runs[i]
 		}
-		if len(runs) > numInlineExtents {
-			var startBlock uint32
-			for i := 0; i < numInlineExtents; i++ {
-				startBlock += runs[i].BlockCount
-			}
-			if err := t.ew.insertExtentRecords(cnid, forkTypeData, startBlock, runs[numInlineExtents:]); err != nil {
-				return err
-			}
-		}
+		spill = runs[min(numInlineExtents, len(runs)):]
 	}
 	if old != nil {
-		if err := t.removeFile(parent, name, old); err != nil {
+		if err := t.removeFile(parent, name, old, true); err != nil {
+			return err
+		}
+	}
+	// The overflow records go in after the old ones are gone: the CNID is shared.
+	if len(spill) > 0 {
+		var startBlock uint32
+		for i := 0; i < numInlineExtents; i++ {
+			startBlock += df.Extents[i].BlockCount
+		}
+		if err := t.ew.insertExtentRecords(cnid, forkTypeData, startBlock, spill); err != nil {
 			return err
 		}
 	}
 	fileRec := encodeFileRecord(cnid, t.v.stamp(timeNow), mode, df)
+	if old != nil && old.flags&kHFSHasAttributesMask != 0 {
+		patchAttrFlag(fileRec, true)
+	}
 	key := encodeCatalogKey(parent, name)
 	rec := assembleCatalogRecord(key, fileRec)
 	if err := t.cw.insertRecord(rec); err != nil {
@@ -441,7 +467,10 @@ var zeroChunk [64 << 10]byte
 
 // removeFile frees the file's data-fork blocks (inline + extents-overflow) and
 // removes its catalog + thread records.
-func (t *txn) removeFile(parent uint32, name string, cf *catalogFile) error {
+//
+// keepAttrs leaves the file's extended attributes in place: the file is being
+// replaced under the same CNID, so they still belong to its successor.
+func (t *txn) removeFile(parent uint32, name string, cf *catalogFile, keepAttrs bool) error {
 	v := t.v
 	for _, e := range cf.dataFork.Extents {
 		if e.BlockCount == 0 {
@@ -457,8 +486,10 @@ func (t *txn) removeFile(parent uint32, name string, cf *catalogFile) error {
 	for _, e := range overflow {
 		t.alc.freeRun(e.StartBlock, e.BlockCount)
 	}
-	if err := t.removeAllAttrs(cf.fileID); err != nil {
-		return err
+	if !keepAttrs {
+		if err := t.removeAllAttrs(cf.fileID); err != nil {
+			return err
+		}
 	}
 	if _, err := t.cw.deleteRecord(catalogKey{parentID: parent, name: name}); err != nil {
 		return err
@@ -471,7 +502,7 @@ func (t *txn) removeFile(parent uint32, name string, cf *catalogFile) error {
 }
 
 // MkDir creates a directory at path.
-func (v *Volume) MkDir(p string, perm os.FileMode) error {
+func (v *Volume) MkDir(p string, perm os.FileMode) (err error) {
 	if err := v.mutable(); err != nil {
 		return err
 	}
@@ -488,6 +519,7 @@ func (v *Volume) MkDir(p string, perm os.FileMode) error {
 	if err != nil {
 		return err
 	}
+	defer v.abortOnErr(&err)
 	cnid := v.nextCNID()
 	mode := uint16(sIFDIR) | uint16(perm.Perm())
 	folderRec := encodeFolderRecord(cnid, v.stamp(timeNow), 0)
@@ -513,7 +545,7 @@ func (v *Volume) MkDir(p string, perm os.FileMode) error {
 }
 
 // DeleteFile removes the regular file (or symlink) at path.
-func (v *Volume) DeleteFile(p string) error {
+func (v *Volume) DeleteFile(p string) (err error) {
 	if err := v.mutable(); err != nil {
 		return err
 	}
@@ -538,7 +570,8 @@ func (v *Volume) DeleteFile(p string) error {
 	if err != nil {
 		return err
 	}
-	if err := t.removeFile(parent, name, rec.file); err != nil {
+	defer v.abortOnErr(&err)
+	if err := t.removeFile(parent, name, rec.file, false); err != nil {
 		return err
 	}
 	v.bumpWriteCount()
@@ -546,7 +579,7 @@ func (v *Volume) DeleteFile(p string) error {
 }
 
 // DeleteDir removes the empty directory at path.
-func (v *Volume) DeleteDir(p string) error {
+func (v *Volume) DeleteDir(p string) (err error) {
 	if err := v.mutable(); err != nil {
 		return err
 	}
@@ -575,6 +608,7 @@ func (v *Volume) DeleteDir(p string) error {
 	if err != nil {
 		return err
 	}
+	defer v.abortOnErr(&err)
 	if err := t.removeAllAttrs(rec.folder.folderID); err != nil {
 		return err
 	}
@@ -595,7 +629,7 @@ func (v *Volume) DeleteDir(p string) error {
 // Rename moves/renames oldPath to newPath. Both parents must exist; newPath
 // must not already exist. The data fork and CNID are preserved (catalog key
 // change + thread parent/name update).
-func (v *Volume) Rename(oldPath, newPath string) error {
+func (v *Volume) Rename(oldPath, newPath string) (err error) {
 	if err := v.mutable(); err != nil {
 		return err
 	}
@@ -623,6 +657,7 @@ func (v *Volume) Rename(oldPath, newPath string) error {
 	if err != nil {
 		return err
 	}
+	defer v.abortOnErr(&err)
 	var cnid uint32
 	var isDir bool
 	switch {
@@ -718,7 +753,7 @@ func (v *Volume) recordBody(parent uint32, name string) ([]byte, bool, error) {
 
 // Symlink creates a symbolic link at linkPath pointing at target. HFS+ stores
 // the target as the data fork of an S_IFLNK file.
-func (v *Volume) Symlink(target, linkPath string) error {
+func (v *Volume) Symlink(target, linkPath string) (err error) {
 	if err := v.mutable(); err != nil {
 		return err
 	}
@@ -738,8 +773,8 @@ func (v *Volume) Symlink(target, linkPath string) error {
 	// The same refusal as putFile, before the target block is written: a link is a
 	// new file (two catalog records) with a one-block data fork at most.
 	bs := int64(v.vh.BlockSize)
+	defer v.abortOnErr(&err)
 	if err := t.roomFor(uint32((int64(len(target))+bs-1)/bs), 2); err != nil {
-		v.abort()
 		return err
 	}
 	mode := uint16(sIFLNK) | 0o777
@@ -860,7 +895,7 @@ var errRootMissing = fmt.Errorf("%w: root folder record missing", ErrCorrupt)
 // SetLabel renames the volume. The label lives as the root folder's catalog
 // key (parent=1, name=label); SetLabel rewrites that key (and the root thread
 // name) and is reflected by the reader and by macOS.
-func (v *Volume) SetLabel(label string) error {
+func (v *Volume) SetLabel(label string) (err error) {
 	if err := v.mutable(); err != nil {
 		return err
 	}
@@ -882,6 +917,7 @@ func (v *Volume) SetLabel(label string) error {
 	if err != nil {
 		return err
 	}
+	defer v.abortOnErr(&err)
 	// Fetch the root folder record body, re-key it, and rewrite the root
 	// thread's nodeName.
 	body, ok, err := v.recordBody(cnidRootParent, old)
