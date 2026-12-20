@@ -40,6 +40,9 @@ type txn struct {
 	cw  *catWriter
 	alc *allocator
 	ew  *extentsWriter
+	// attrs is an attributes tree this transaction created; the volume only
+	// adopts it when the commit reparses the image.
+	attrs *btree
 }
 
 func (v *Volume) begin() (*txn, error) {
@@ -454,6 +457,9 @@ func (t *txn) removeFile(parent uint32, name string, cf *catalogFile) error {
 	for _, e := range overflow {
 		t.alc.freeRun(e.StartBlock, e.BlockCount)
 	}
+	if err := t.removeAllAttrs(cf.fileID); err != nil {
+		return err
+	}
 	if _, err := t.cw.deleteRecord(catalogKey{parentID: parent, name: name}); err != nil {
 		return err
 	}
@@ -567,6 +573,9 @@ func (v *Volume) DeleteDir(p string) error {
 	}
 	t, err := v.begin()
 	if err != nil {
+		return err
+	}
+	if err := t.removeAllAttrs(rec.folder.folderID); err != nil {
 		return err
 	}
 	if _, err := t.cw.deleteRecord(catalogKey{parentID: parent, name: name}); err != nil {

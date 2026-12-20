@@ -171,6 +171,11 @@ func (bw *btreeWriter) appendForkExtents(runs []extentDescriptor) error {
 
 // encodeForkDescriptor writes a forkData into an 80-byte descriptor.
 func (bw *btreeWriter) encodeForkDescriptor(dst []byte, fd forkData) {
+	encodeForkData(dst, fd)
+}
+
+// encodeForkData writes a forkData into an 80-byte descriptor.
+func encodeForkData(dst []byte, fd forkData) {
 	binary.BigEndian.PutUint64(dst[0:8], fd.LogicalSize)
 	binary.BigEndian.PutUint32(dst[8:12], fd.ClumpSize)
 	binary.BigEndian.PutUint32(dst[12:16], fd.TotalBlocks)

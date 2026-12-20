@@ -42,8 +42,10 @@
 //
 // Out of scope (deliberate non-goals, as with the btrfs/xfs siblings):
 //
-//   - decmpfs compression, resource forks, extended attributes and
-//     indirect-node hardlink following are not implemented; see the README
+//   - decmpfs compression, resource forks and
+//     indirect-node hardlink following are not implemented (extended
+//     attributes are: GetXattr, ListXattr, SetXattr, RemoveXattr; a value
+//     too large for an inline record is readable but not writable); see the README
 //     Status section. A compressed file or a hard-link record is refused with
 //     ErrUnsupported by every read or replace of its data fork. Journaling IS implemented: a non-empty HFSJ journal is
 //     replayed (WithJournalReplay, and at a writable open) and a journaled
