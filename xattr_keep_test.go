@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math/rand"
 	"strings"
 	"testing"
@@ -156,6 +157,54 @@ func TestXattrSurvivesOverwriteOfAFragmentedFile(t *testing.T) {
 	}
 	if g, err := v.GetXattr("/big", "user.keep"); err != nil || string(g) != "kept" {
 		t.Fatalf("after Truncate: GetXattr = %q, %v", g, err)
+	}
+}
+
+// A read that fails anywhere in an overwrite of a fragmented file (its old
+// records removed, the new overflow records inserted) leaves the old file or the
+// new one on the image, never a mixture, and the attribute either way.
+func TestXattrOverwriteOfAFragmentedFileSurfacesReadFaults(t *testing.T) {
+	v, f, old := xaFragmented(t)
+	bs := int(v.vh.BlockSize)
+	repl := make([]byte, (numInlineExtents+12)*bs)
+	rand.New(rand.NewSource(3)).Read(repl)
+	fired := 0
+	for n := int64(1); n <= 400; n++ {
+		f.failRead = f.reads.Load() + n
+		err := mutateNoPanic(func() error { return v.WriteFile("/big", repl, 0o644) })
+		hit := f.reads.Load() >= f.failRead
+		f.failRead = 0
+		if !hit {
+			if err != nil {
+				t.Fatalf("read %d: no fault fired and WriteFile = %v", n, err)
+			}
+			break
+		}
+		fired++
+		// A fault after the commit (its reopen reads the trees again) leaves the
+		// overwrite done on the image, and openTrees tolerates an unreadable
+		// extents tree by design: the parsed view is rebuilt here, then the image
+		// is judged. It holds the old file or the new one, never a mixture, and
+		// the new one when WriteFile said nil.
+		if rerr := v.reopen(); rerr != nil {
+			t.Fatalf("read %d: reopen: %v", n, rerr)
+		}
+		got, rerr := v.ReadFile("/big")
+		isNew := rerr == nil && bytes.Equal(got, repl)
+		if rerr != nil || (!isNew && !bytes.Equal(got, old)) || (err == nil && !isNew) {
+			t.Fatalf("read %d failed (WriteFile = %v): the file reads back %d bytes, %v", n, err, len(got), rerr)
+		}
+		if g, gerr := v.GetXattr("/big", "user.keep"); gerr != nil || string(g) != "kept" {
+			t.Fatalf("read %d failed (WriteFile = %v): GetXattr = %q, %v", n, err, g, gerr)
+		}
+		if isNew {
+			old = repl
+			repl = bytes.Clone(repl)
+			repl[0] ^= 0xff
+		}
+	}
+	if fired < 5 {
+		t.Fatalf("only %d faults fired", fired)
 	}
 }
 
@@ -429,6 +478,46 @@ func TestXattrRemoveRefusesExtentsOverVolumeHeaderBlocks(t *testing.T) {
 				t.Error("a refused removal changed the image")
 			}
 		})
+	}
+}
+
+// A volume with no extents-overflow tree has no continuation extents to hit.
+func TestXattrOverlapsReservedWithoutAnExtentsTree(t *testing.T) {
+	img, e := xaForkOn(t, func(count, total uint32) uint32 { return total / 2 })
+	v, _ := xaOpen(t, img)
+	v.extentsTree = nil
+	hit, err := mutateNoPanicBool(func() (bool, error) { return v.overlapsReserved(e) })
+	if err != nil || hit {
+		t.Fatalf("overlapsReserved without an extents tree = %v, %v, want false, nil", hit, err)
+	}
+}
+
+func mutateNoPanicBool(f func() (bool, error)) (hit bool, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic: %v", r)
+		}
+	}()
+	return f()
+}
+
+// A read that fails while the overflow records are consulted is the removal's
+// error: it is not "no overlap", and the image stays as it was.
+func TestXattrRemoveSurfacesAnOverflowReadFault(t *testing.T) {
+	img, e := xaForkOn(t, func(count, total uint32) uint32 { return total / 2 })
+	// The overflow tree's root points past the end of its fork: every lookup
+	// fails to read a node.
+	v, f := xaOpen(t, bytes.Clone(img))
+	v.extentsTree.header.RootNode = 0x7fffffff
+	if hit, err := v.overlapsReserved(e); err == nil || hit {
+		t.Fatalf("overlapsReserved with an unreadable tree = %v, %v, want an error", hit, err)
+	}
+	before := bytes.Clone(f.img)
+	if err := mutateNoPanic(func() error { return v.RemoveXattr("/f.txt", "user.big") }); err == nil {
+		t.Fatal("RemoveXattr with an unreadable overflow tree returned nil")
+	}
+	if !bytes.Equal(before, f.img) {
+		t.Error("a refused RemoveXattr changed the image")
 	}
 }
 
