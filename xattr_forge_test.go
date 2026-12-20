@@ -262,9 +262,12 @@ func TestXattrCorruptTreeHeaderIsReportedByEveryOperation(t *testing.T) {
 		"Set too large": func() error { return v.SetXattr("/a", "user.a", make([]byte, 5000)) },
 		"Set no path":   func() error { return v.SetXattr("/nowhere", "user.a", []byte("1")) },
 	}
+	// A refused mutation aborts, which reopens the attributes tree and so
+	// rebuilds attrsErr: compare the message and the class, not the instance.
+	want := v.attrsErr.Error()
 	for name, op := range ops {
-		if err := mutateNoPanic(op); !errors.Is(err, v.attrsErr) {
-			t.Errorf("%s = %v, want the tree's own error %v", name, err, v.attrsErr)
+		if err := mutateNoPanic(op); err == nil || err.Error() != want || !errors.Is(err, ErrCorrupt) {
+			t.Errorf("%s = %v, want the tree's own error %v", name, err, want)
 		}
 	}
 	if !bytes.Equal(before, f.img) {
