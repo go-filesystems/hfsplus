@@ -290,11 +290,13 @@ func (v *Volume) WriteFile(p string, data []byte, perm os.FileMode) error {
 // written straight to their blocks, so a later failure in such a fallback would
 // restore the old catalog entry over blocks already holding the new bytes -- a
 // silently corrupted file instead of a refusal (review of PR #85).
-func (v *Volume) putFile(parent uint32, name string, old *catalogFile, data []byte, mode uint16) error {
+func (v *Volume) putFile(parent uint32, name string, old *catalogFile, data []byte, mode uint16) (err error) {
 	t, err := v.begin()
 	if err != nil {
 		return err
 	}
+	// A commit whose re-read is refused returns before it discards the edits.
+	defer v.abortOnErr(&err)
 	// Refuse before any data is written what the free blocks cannot hold with the
 	// B-tree growth of the two catalog records (issue #88). A replacement is
 	// charged no catalog growth, as a bound, not a proof: createFile gives it a new
