@@ -74,19 +74,19 @@ func (v *Volume) begin() (*txn, error) {
 		return nil, err
 	}
 	v.extentsWriter = ew
+	// A begin that fails from here on hands the caller no transaction to abort.
+	bound := false
+	defer func() {
+		if !bound {
+			v.extentsWriter = nil
+		}
+	}()
 	cw, err := v.newCatWriter(alc)
 	if err != nil {
-		return nil, v.unbindExtents(err)
+		return nil, err
 	}
+	bound = true
 	return &txn{v: v, cw: cw, alc: alc, ew: ew}, nil
-}
-
-// unbindExtents is for a begin() that fails after it bound the extents writer:
-// the caller holds no transaction to abort, so the writer is dropped here. It
-// returns err unchanged.
-func (v *Volume) unbindExtents(err error) error {
-	v.extentsWriter = nil
-	return err
 }
 
 // commit flushes the allocator bitmap, reparses the volume from the mutated
