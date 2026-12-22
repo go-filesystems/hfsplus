@@ -74,7 +74,7 @@ func (v *Volume) FinderInfo(p string) ([finderInfoLen]byte, error) {
 // The record is re-keyed rather than patched in place, because the catalog is
 // a B-tree and its writer owns node layout; delete-then-insert with the same
 // key is how SetLabel already does it.
-func (v *Volume) SetFinderInfo(p string, info [finderInfoLen]byte) error {
+func (v *Volume) SetFinderInfo(p string, info [finderInfoLen]byte) (err error) {
 	if err := v.mutable(); err != nil {
 		return err
 	}
@@ -102,6 +102,7 @@ func (v *Volume) SetFinderInfo(p string, info [finderInfoLen]byte) error {
 	if err != nil {
 		return err
 	}
+	defer v.abortOnErr(&err)
 	key := catalogKey{parentID: parent, name: name}
 	if _, err := t.cw.deleteRecord(key); err != nil {
 		return err

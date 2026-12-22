@@ -59,7 +59,7 @@ func (v *Volume) Chown(p string, uid, gid uint32) error {
 // patchBSD applies mutate to the BSD info of the record at p and refreshes
 // attributeModDate, all before anything is written if the clock or the record is
 // unusable.
-func (v *Volume) patchBSD(p string, mutate func(data []byte)) error {
+func (v *Volume) patchBSD(p string, mutate func(data []byte)) (err error) {
 	if err := v.mutable(); err != nil {
 		return err
 	}
@@ -88,6 +88,7 @@ func (v *Volume) patchBSD(p string, mutate func(data []byte)) error {
 	if err != nil {
 		return err
 	}
+	defer v.abortOnErr(&err)
 	if err := t.cw.patchRecord(parent, name, func(data []byte) {
 		mutate(data)
 		binary.BigEndian.PutUint32(data[20:], c) // attributeModDate

@@ -56,12 +56,11 @@ func encodeHFSDate(field string, t time.Time) (uint32, error) {
 // The record is patched in place in its catalog leaf node (the length does not
 // change, so no node is split or merged and the B-tree stays valid), then the
 // image is committed like every other mutation.
-func (v *Volume) Chtimes(p string, atime, mtime time.Time) error {
+func (v *Volume) Chtimes(p string, atime, mtime time.Time) (err error) {
 	if err := v.mutable(); err != nil {
 		return err
 	}
 	var a, m, c uint32
-	var err error
 	if !atime.IsZero() {
 		if a, err = encodeHFSDate("atime", atime); err != nil {
 			return err
@@ -96,6 +95,7 @@ func (v *Volume) Chtimes(p string, atime, mtime time.Time) error {
 	if err != nil {
 		return err
 	}
+	defer v.abortOnErr(&err)
 	if err := t.cw.patchRecord(parent, name, func(data []byte) {
 		putHFSDates(data, atime, a, mtime, m, c)
 	}); err != nil {

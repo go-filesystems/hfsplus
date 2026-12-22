@@ -412,9 +412,108 @@ func TestAbortOnErr(t *testing.T) {
 	}
 }
 
-// Every other mutator also settles when a store write fails after begin: MkDir,
-// Rename, Symlink and SetLabel are refused through a failing data store.
+// Every other mutator also settles when it is refused between begin and commit:
+// MkDir, Rename, Symlink and SetLabel are refused by a read fault at each point of
+// their transaction, and none may leave its staged edits behind. A write fault
+// would not do: a commit that fails discards its edits itself, so only a refusal
+// before the commit is held by the deferred abortOnErr.
 func TestRefusedMutatorsLeaveNothingStaged(t *testing.T) {
+	base := xaBase(t, false)
+	for _, c := range []struct {
+		name string
+		do   func(v *Volume) error
+	}{
+		{"MkDir", func(v *Volume) error { return v.MkDir("/newdir", 0o755) }},
+		{"Rename", func(v *Volume) error { return v.Rename("/a", "/renamed") }},
+		{"RenameAcross", func(v *Volume) error {
+			if err := v.MkDir("/d", 0o755); err != nil {
+				return err
+			}
+			return v.Rename("/a", "/d/a")
+		}},
+		{"Symlink", func(v *Volume) error { return v.Symlink("/a", "/link") }},
+		{"SetLabel", func(v *Volume) error { return v.SetLabel("OTHER") }},
+		{"Chmod", func(v *Volume) error { return v.Chmod("/a", 0o600) }},
+		{"Chown", func(v *Volume) error { return v.Chown("/a", 1, 2) }},
+		{"SetFinderInfo", func(v *Volume) error { return v.SetFinderInfo("/a", [finderInfoLen]byte{1}) }},
+		{"Chtimes", func(v *Volume) error { return v.Chtimes("/a", timeNow(), timeNow()) }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			refused := 0
+			for n := int64(1); n <= 300; n++ {
+				v, f := xaOpen(t, bytes.Clone(base))
+				f.failRead = f.reads.Load() + n
+				err := mutateNoPanic(func() error { return c.do(v) })
+				hit := f.reads.Load() >= f.failRead
+				f.failRead = 0
+				if !hit {
+					break
+				}
+				if err == nil {
+					continue
+				}
+				refused++
+				if s := xaSettled(v); s != "" {
+					t.Fatalf("read fault %d: %s", n, s)
+				}
+			}
+			if refused == 0 {
+				t.Fatal("no read fault refused the mutation: the sweep checks nothing")
+			}
+		})
+	}
+}
+
+// A rename on a catalog of several leaves touches nodes the first edit did not
+// stage, so a read can be refused AFTER an edit is staged: the one place the
+// rename's own abortOnErr is the only thing that settles the volume.
+func TestRefusedRenameOnABigCatalogLeavesNothingStaged(t *testing.T) {
+	base, err := Mkfs(8<<20, FormatConfig{Label: "XFORGE"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	v0, f0 := xaOpen(t, base)
+	for i := 0; i < 400; i++ {
+		if err := v0.WriteFile(fmt.Sprintf("/file-with-a-long-enough-name-%04d", i), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	img := bytes.Clone(f0.img)
+	for _, c := range []struct {
+		name string
+		do   func(v *Volume) error
+	}{
+		{"Rename", func(v *Volume) error { return v.Rename("/file-with-a-long-enough-name-0003", "/zz-renamed") }},
+		{"SetLabel", func(v *Volume) error { return v.SetLabel("OTHER") }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			refused := 0
+			for n := int64(1); n <= 2000; n++ {
+				v, f := xaOpen(t, bytes.Clone(img))
+				f.failRead = f.reads.Load() + n
+				err := mutateNoPanic(func() error { return c.do(v) })
+				hit := f.reads.Load() >= f.failRead
+				f.failRead = 0
+				if !hit {
+					break
+				}
+				if err == nil {
+					continue
+				}
+				refused++
+				if s := xaSettled(v); s != "" {
+					t.Fatalf("read fault %d: %s", n, s)
+				}
+			}
+			if refused == 0 {
+				t.Fatal("no read fault refused the mutation: the sweep checks nothing")
+			}
+		})
+	}
+}
+
+// The same four, refused by a failing write: the commit settles itself.
+func TestRefusedMutatorsLeaveNothingStagedOnAWriteFault(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		do   func(v *Volume) error
@@ -431,7 +530,7 @@ func TestRefusedMutatorsLeaveNothingStaged(t *testing.T) {
 			err := mutateNoPanic(func() error { return c.do(v) })
 			f.failWrite = 0
 			if err == nil {
-				t.Skip("this mutator did not reach a write")
+				t.Fatal("this mutator did not reach a write")
 			}
 			if s := xaSettled(v); s != "" {
 				t.Error(s)
