@@ -334,6 +334,13 @@ func (v *Volume) freeBlocks() (uint32, error) {
 	return v.vh.FreeBlocks, nil
 }
 
+// insertSpill inserts a new fork's overflow extent records; a variable so a test
+// can force the failure of this step, which no ordinary fault reaches (the nodes
+// it reads were loaded by the removal of the old records just before).
+var insertSpill = func(ew *extentsWriter, cnid, startBlock uint32, spill []extentDescriptor) error {
+	return ew.insertExtentRecords(cnid, forkTypeData, startBlock, spill)
+}
+
 // abortOnErr is deferred right after begin() by a mutator with a named error
 // result: a refusal before commit drops the staged edits at once, so the handle
 // never serves them (review of PR #111, finding B). A commit that failed has
@@ -406,10 +413,10 @@ func (t *txn) createFile(parent uint32, name string, data []byte, mode uint16, o
 	// The overflow records go in after the old ones are gone: the CNID is shared.
 	if len(spill) > 0 {
 		var startBlock uint32
-		for i := 0; i < numInlineExtents; i++ {
-			startBlock += df.Extents[i].BlockCount
+		for _, e := range df.Extents { // the unused inline extents are zero
+			startBlock += e.BlockCount
 		}
-		if err := t.ew.insertExtentRecords(cnid, forkTypeData, startBlock, spill); err != nil {
+		if err := insertSpill(t.ew, cnid, startBlock, spill); err != nil {
 			return err
 		}
 	}
@@ -773,10 +780,11 @@ func (v *Volume) Symlink(target, linkPath string) (err error) {
 	// The same refusal as putFile, before the target block is written: a link is a
 	// new file (two catalog records) with a one-block data fork at most.
 	bs := int64(v.vh.BlockSize)
-	defer v.abortOnErr(&err)
 	if err := t.roomFor(uint32((int64(len(target))+bs-1)/bs), 2); err != nil {
+		v.abort()
 		return err
 	}
+	defer v.abortOnErr(&err)
 	mode := uint16(sIFLNK) | 0o777
 	if err := t.createFile(parent, name, []byte(target), mode, nil); err != nil {
 		return err

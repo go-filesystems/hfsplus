@@ -267,7 +267,9 @@ func (v *Volume) overlapsSpecial(e extentDescriptor) bool {
 		if overlap(e, head) {
 			return true
 		}
-		if v.vh.TotalBlocks >= tail && overlap(e, extentDescriptor{StartBlock: v.vh.TotalBlocks - tail, BlockCount: tail}) {
+		// Signed, so a volume smaller than the reserved tail needs no guard: its
+		// tail then starts below block 0.
+		if e.BlockCount != 0 && int64(e.StartBlock)+int64(e.BlockCount) > int64(v.vh.TotalBlocks)-int64(tail) {
 			return true
 		}
 	}

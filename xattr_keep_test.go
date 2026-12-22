@@ -233,6 +233,42 @@ func xaFragmented(t *testing.T) (*Volume, *faultRW, []byte) {
 	return v, f, want
 }
 
+// The insert of the new fork's overflow records is an error path of an overwrite:
+// a fragmented replacement of a one-block file, with the insert forced to fail
+// through the insertSpill seam. The overwrite is refused, nothing is staged and
+// the file and its attribute read as before.
+func TestOverwriteSpillInsertFailureIsRefusedAndAborted(t *testing.T) {
+	v, f, _ := xaFragmented(t)
+	bs := int(v.vh.BlockSize)
+	small := bytes.Repeat([]byte{7}, bs)
+	if err := v.WriteFile("/small", small, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.SetXattr("/small", "user.keep", []byte("kept")); err != nil {
+		t.Fatal(err)
+	}
+	repl := make([]byte, (numInlineExtents+6)*bs)
+	boom := errors.New("insert failed")
+	calls := 0
+	old := insertSpill
+	insertSpill = func(*extentsWriter, uint32, uint32, []extentDescriptor) error { calls++; return boom }
+	defer func() { insertSpill = old }()
+	before := bytes.Clone(f.img)
+	err := mutateNoPanic(func() error { return v.WriteFile("/small", repl, 0o644) })
+	if !errors.Is(err, boom) || calls != 1 {
+		t.Fatalf("WriteFile = %v after %d inserts, want the insert's error", err, calls)
+	}
+	if !bytes.Equal(before, f.img) {
+		t.Error("the refused overwrite changed the image")
+	}
+	if got, rerr := v.ReadFile("/small"); rerr != nil || !bytes.Equal(got, small) {
+		t.Fatalf("/small reads back %d bytes, %v", len(got), rerr)
+	}
+	if g, gerr := v.GetXattr("/small", "user.keep"); gerr != nil || string(g) != "kept" {
+		t.Fatalf("GetXattr = %q, %v", g, gerr)
+	}
+}
+
 // A damaged attributes tree no longer refuses an overwrite or a Truncate: the
 // records are not touched, so they are not read either, and they stay as they were.
 func TestXattrOverwriteWithADamagedTreeKeepsItsRecords(t *testing.T) {
