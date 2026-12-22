@@ -2,6 +2,7 @@ package hfsplus
 
 import (
 	"bytes"
+	"errors"
 	"math/rand"
 	"testing"
 )
@@ -121,6 +122,46 @@ func rsrcVolumeImage(t *testing.T, fragmented bool, dblocks, rblocks uint32) (*V
 	}
 	want := rsrcPlant(t, v, "/f", rblocks)
 	return v, want, bytes.Clone(f.img)
+}
+
+// A refusal of the fork's record deletion, for either fork, refuses the whole
+// mutation, leaves nothing staged and leaves the file readable.
+func TestForkRecordDeletionRefusalIsReturned(t *testing.T) {
+	boom := errors.New("delete failed")
+	for _, c := range []struct {
+		name     string
+		failType uint8
+		do       func(v *Volume) error
+	}{
+		{"DeleteFile data fork", forkTypeData, func(v *Volume) error { return v.DeleteFile("/f") }},
+		{"DeleteFile resource fork", forkTypeRsrc, func(v *Volume) error { return v.DeleteFile("/f") }},
+		{"overwrite data fork", forkTypeData, func(v *Volume) error { return v.WriteFile("/f", []byte("n"), 0o644) }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			v, want := rsrcVolume(t, false, 2, 2)
+			old := deleteForkRecords
+			deleteForkRecords = func(ew *extentsWriter, cnid uint32, ft uint8) ([]extentDescriptor, error) {
+				if ft == c.failType {
+					return nil, boom
+				}
+				return old(ew, cnid, ft)
+			}
+			defer func() { deleteForkRecords = old }()
+			free := v.vh.FreeBlocks
+			if err := mutateNoPanic(func() error { return c.do(v) }); !errors.Is(err, boom) {
+				t.Fatalf("got %v, want the deletion's error", err)
+			}
+			if s := xaSettled(v); s != "" {
+				t.Fatal(s)
+			}
+			if v.vh.FreeBlocks != free {
+				t.Fatalf("free blocks %d -> %d after a refusal", free, v.vh.FreeBlocks)
+			}
+			if _, got := rsrcRead(t, v, "/f"); !bytes.Equal(got, want) {
+				t.Fatal("the resource fork changed after a refusal")
+			}
+		})
+	}
 }
 
 // A read refused while a fork's blocks are being freed must refuse the whole

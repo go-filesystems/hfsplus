@@ -76,11 +76,17 @@ func (v *Volume) begin() (*txn, error) {
 	v.extentsWriter = ew
 	cw, err := v.newCatWriter(alc)
 	if err != nil {
-		// The caller has no transaction to abort: unbind the writer here.
-		v.extentsWriter = nil
-		return nil, err
+		return nil, v.unbindExtents(err)
 	}
 	return &txn{v: v, cw: cw, alc: alc, ew: ew}, nil
+}
+
+// unbindExtents is for a begin() that fails after it bound the extents writer:
+// the caller holds no transaction to abort, so the writer is dropped here. It
+// returns err unchanged.
+func (v *Volume) unbindExtents(err error) error {
+	v.extentsWriter = nil
+	return err
 }
 
 // commit flushes the allocator bitmap, reparses the volume from the mutated
@@ -516,6 +522,13 @@ func (t *txn) removeFile(parent uint32, name string, cf *catalogFile, keepAttrs 
 // catalog file record (TN1150: 88 + the data fork's 80 bytes).
 const catalogRsrcForkOffset = 168
 
+// deleteForkRecords drops a fork's overflow records; a variable so a test can
+// force the failure of this step, which no read fault reaches (the nodes it
+// edits were loaded by begin).
+var deleteForkRecords = func(ew *extentsWriter, cnid uint32, forkType uint8) ([]extentDescriptor, error) {
+	return ew.deleteAllForFork(cnid, forkType)
+}
+
 // freeFork frees a fork's inline extents and the extents-overflow records of
 // forkType, and drops those records.
 func (t *txn) freeFork(cnid uint32, fd forkData, forkType uint8) error {
@@ -525,7 +538,7 @@ func (t *txn) freeFork(cnid uint32, fd forkData, forkType uint8) error {
 		}
 		t.alc.freeRun(e.StartBlock, e.BlockCount)
 	}
-	overflow, err := t.ew.deleteAllForFork(cnid, forkType)
+	overflow, err := deleteForkRecords(t.ew, cnid, forkType)
 	if err != nil {
 		return err
 	}
