@@ -330,7 +330,7 @@ func TestRemovalSingleFaultIsReturned(t *testing.T) {
 	// Probe: how many reads one removal makes.
 	_, tx, old, rw := setup(0, nil)
 	before := rw.reads.Load()
-	if err := tx.removeFile(2, "f", old); err != nil {
+	if err := tx.removeFile(2, "f", old, false); err != nil {
 		t.Fatal(err)
 	}
 	n := rw.reads.Load() - before

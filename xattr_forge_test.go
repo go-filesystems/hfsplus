@@ -262,9 +262,12 @@ func TestXattrCorruptTreeHeaderIsReportedByEveryOperation(t *testing.T) {
 		"Set too large": func() error { return v.SetXattr("/a", "user.a", make([]byte, 5000)) },
 		"Set no path":   func() error { return v.SetXattr("/nowhere", "user.a", []byte("1")) },
 	}
+	// A refused mutation aborts, which reopens the attributes tree and so
+	// rebuilds attrsErr: compare the message and the class, not the instance.
+	want := v.attrsErr.Error()
 	for name, op := range ops {
-		if err := mutateNoPanic(op); !errors.Is(err, v.attrsErr) {
-			t.Errorf("%s = %v, want the tree's own error %v", name, err, v.attrsErr)
+		if err := mutateNoPanic(op); err == nil || err.Error() != want || !errors.Is(err, ErrCorrupt) {
+			t.Errorf("%s = %v, want the tree's own error %v", name, err, want)
 		}
 	}
 	if !bytes.Equal(before, f.img) {
@@ -631,7 +634,10 @@ func TestXattrRemoveRefusesExtentsOutsideTheVolume(t *testing.T) {
 		name  string
 		delta int64 // end of the extent relative to the volume's block count
 		ok    bool
-	}{{"one past the end", 1, false}, {"exactly the end", 0, true}} {
+		// The last block(s) hold the alternate volume header (TN1150): an extent that
+		// reaches the end of the volume covers it, so only one that stops a block short
+		// (the fixture's blocks are 4096 bytes: the header takes exactly one) is valid.
+	}{{"one past the end", 1, false}, {"exactly the end", 0, false}, {"just before the alternate header", -1, true}} {
 		t.Run(c.name, func(t *testing.T) {
 			img := xaFixtureImage(t)
 			g := xaGeometry(t, img)
@@ -658,8 +664,12 @@ func TestXattrRemoveRefusesExtentsOutsideTheVolume(t *testing.T) {
 					t.Errorf("RemoveXattr = %v, want it to succeed", err)
 				}
 				if !c.ok {
-					if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "outside the volume") {
-						t.Errorf("RemoveXattr = %v, want ErrCorrupt (outside the volume)", err)
+					why := "outside the volume"
+					if c.delta == 0 {
+						why = "overlaps a system file" // the alternate volume header
+					}
+					if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), why) {
+						t.Errorf("RemoveXattr = %v, want ErrCorrupt (%s)", err, why)
 					}
 					if !bytes.Equal(before, f.img) {
 						t.Error("a refused removal changed the image")

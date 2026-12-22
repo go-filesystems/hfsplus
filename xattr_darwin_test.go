@@ -211,6 +211,51 @@ func TestDarwinXattrDeleteLeavesNoOrphans(t *testing.T) {
 	xattrFsck(t, p)
 }
 
+// TestDarwinXattrSurvivesOverwrite: a Truncate and an overwriting WriteFile keep
+// the file's CNID, hence its attributes, and fsck_hfs finds
+// the volume consistent (the has-attributes flag and the attribute count agree).
+func TestDarwinXattrSurvivesOverwrite(t *testing.T) {
+	requireTools(t)
+	p := filepath.Join(t.TempDir(), "keep.img")
+	v := formatFileVolume(t, p, 16<<20, FormatConfig{Label: "GOKEEP"})
+	if err := v.WriteFile("/f.txt", []byte("first"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	big := []byte(strings.Repeat("0123456789", 300)) // the driver writes inline records only
+	for _, a := range []struct {
+		n string
+		v []byte
+	}{{"user.small", []byte("hello")}, {"user.big", big}} {
+		if err := v.SetXattr("/f.txt", a.n, a.v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(step string) {
+		t.Helper()
+		for _, a := range []struct {
+			n string
+			v []byte
+		}{{"user.small", []byte("hello")}, {"user.big", big}} {
+			if got, err := v.GetXattr("/f.txt", a.n); err != nil || string(got) != string(a.v) {
+				t.Fatalf("%s: GetXattr(%s) = %d bytes, %v", step, a.n, len(got), err)
+			}
+		}
+	}
+	if err := v.Truncate("/f.txt", 2); err != nil {
+		t.Fatal(err)
+	}
+	check("truncate")
+	if err := v.WriteFile("/f.txt", []byte(strings.Repeat("y", 40000)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	check("overwrite")
+	if got, err := v.ReadFile("/f.txt"); err != nil || len(got) != 40000 {
+		t.Fatalf("ReadFile = %d bytes, %v", len(got), err)
+	}
+	v.Close()
+	xattrFsck(t, p)
+}
+
 // TestDarwinXattrLongMultiByteName: names are limited to 127 UTF-8 bytes
 // (XATTR_MAXNAMELEN); a 127-byte multi-byte name is accepted and macOS reads it,
 // a 128-byte one is refused.

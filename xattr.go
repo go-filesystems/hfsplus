@@ -80,7 +80,7 @@ var (
 	ErrXattrNotFound = errors.New("hfsplus: no such extended attribute")
 
 	// ErrXattrName is returned for a name that cannot be stored: empty, not valid
-	// UTF-8, or longer than 127 UTF-16 code units.
+	// UTF-8, or longer than 127 UTF-8 bytes.
 	ErrXattrName = errors.New("hfsplus: invalid extended attribute name")
 
 	// ErrXattrTooLarge is returned by SetXattr for a value that does not fit in

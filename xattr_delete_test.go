@@ -156,9 +156,10 @@ func TestXattrRemoveRefusesExtentsOverlappingSystemFiles(t *testing.T) {
 	}
 }
 
-// WriteFile over an existing file gives the new file a new CNID and removes the
-// old record; the old CNID's attributes go with it, leaving no orphans.
-func TestXattrOverwriteLeavesNoOrphans(t *testing.T) {
+// WriteFile over an existing file keeps its CNID, so the attributes stay with it
+// (TestXattrSurvivesOverwriteAndTruncate); only deleting the file removes them,
+// leaving no orphans for its CNID.
+func TestXattrOverwriteThenDeleteLeavesNoOrphans(t *testing.T) {
 	v := openXattrFixture(t, true)
 	_, _, id, err := v.xattrTarget("/f.txt")
 	if err != nil {
@@ -167,8 +168,14 @@ func TestXattrOverwriteLeavesNoOrphans(t *testing.T) {
 	if err := v.WriteFile("/f.txt", []byte("new"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if items, err := v.scanAttrs(id); err != nil || len(items) == 0 {
+		t.Fatalf("%d attribute records after an overwrite, %v", len(items), err)
+	}
+	if err := v.DeleteFile("/f.txt"); err != nil {
+		t.Fatal(err)
+	}
 	if items, err := v.scanAttrs(id); err != nil || len(items) != 0 {
-		t.Errorf("%d attribute records left for the replaced CNID, %v", len(items), err)
+		t.Errorf("%d attribute records left for the deleted CNID, %v", len(items), err)
 	}
 }
 
