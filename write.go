@@ -305,11 +305,10 @@ func (v *Volume) putFile(parent uint32, name string, old *catalogFile, data []by
 	defer v.abortOnErr(&err)
 	// Refuse before any data is written what the free blocks cannot hold with the
 	// B-tree growth of the two catalog records (issue #88). A replacement is
-	// charged no catalog growth, as a bound, not a proof: createFile gives it a new
-	// CNID, so its file record keeps its key and size but its thread record changes
-	// key (the old thread is deleted, the new one inserted into the rightmost
-	// leaf); no state was found where that insert needed a node the delete had not
-	// freed. createFile allocates and writes the new data first and removes the old
+	// charged no catalog growth, as a bound, not a proof: createFile keeps the old
+	// CNID, so the file record and the thread record are deleted and inserted again
+	// under the same keys; no state was found where an insert needed a node the
+	// delete had not freed. createFile allocates and writes the new data first and removes the old
 	// records last; the new data is charged without the old blocks, the
 	// allocate-before-free rule of #77.
 	bs := int64(v.vh.BlockSize)
@@ -531,18 +530,44 @@ var deleteForkRecords = func(ew *extentsWriter, cnid uint32, forkType uint8) ([]
 
 // freeFork frees a fork's inline extents and the extents-overflow records of
 // forkType, and drops those records.
+//
+// The extents come from the disk, so none is trusted: before any block is freed
+// every extent must lie inside the volume (no 32-bit wrap), must not touch the
+// volume headers or a system file, and the extents must add up to the fork's
+// TotalBlocks. A fork that fails is refused with ErrCorrupt and nothing is freed
+// (the caller aborts the staged edits), so a crafted image can neither free its
+// own metadata nor make freeRun loop over billions of blocks.
 func (t *txn) freeFork(cnid uint32, fd forkData, forkType uint8) error {
+	var runs []extentDescriptor
 	for _, e := range fd.Extents {
 		if e.BlockCount == 0 {
 			break
 		}
-		t.alc.freeRun(e.StartBlock, e.BlockCount)
+		runs = append(runs, e)
 	}
 	overflow, err := deleteForkRecords(t.ew, cnid, forkType)
 	if err != nil {
 		return err
 	}
-	for _, e := range overflow {
+	runs = append(runs, overflow...)
+	var sum uint64
+	for _, e := range runs {
+		if uint64(e.StartBlock)+uint64(e.BlockCount) > uint64(t.alc.bits) || uint64(e.StartBlock)+uint64(e.BlockCount) > uint64(t.v.vh.TotalBlocks) {
+			return fmt.Errorf("%w: fork extent [%d,+%d) of file %d lies outside the volume", ErrCorrupt, e.StartBlock, e.BlockCount, cnid)
+		}
+		hit, err := t.v.overlapsReserved(e)
+		if err != nil {
+			return err
+		}
+		if hit {
+			return fmt.Errorf("%w: fork extent [%d,+%d) of file %d overlaps a system file", ErrCorrupt, e.StartBlock, e.BlockCount, cnid)
+		}
+		sum += uint64(e.BlockCount)
+	}
+	if sum != uint64(fd.TotalBlocks) {
+		return fmt.Errorf("%w: file %d fork extents cover %d blocks, its fork record says %d", ErrCorrupt, cnid, sum, fd.TotalBlocks)
+	}
+	for _, e := range runs {
 		t.alc.freeRun(e.StartBlock, e.BlockCount)
 	}
 	return nil

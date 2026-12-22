@@ -45,6 +45,9 @@ type Volume struct {
 	vh          *volumeHeader
 	catalogTree *btree
 	extentsTree *btree
+	// extentsErr is why a non-empty extents file could not be opened; a writable
+	// handle refuses to exist with it (see openTrees).
+	extentsErr error
 	// attrsTree is the attributes B-tree (nil when the volume has none);
 	// attrsErr is why it could not be opened. Neither fails the open: the
 	// extended-attribute calls report it, and so does every call that must
@@ -203,20 +206,34 @@ func WithJournalReplay() OpenOption { return func(c *openConfig) { c.replayJourn
 // extents) so the catalog fork — which may have spilled past its eight inline
 // extents — can resolve its full extent list through it.
 func (v *Volume) openTrees() error {
-	v.extentsTree = nil
+	v.extentsTree, v.extentsErr = nil, nil
 	if ef := newSpecialFork(v, v.vh.ExtentsFile); ef.size > 0 {
-		if bt, err := openBTree(ef); err == nil {
+		bt, err := openBTree(ef)
+		if err == nil {
 			v.extentsTree = bt
+		} else {
+			v.extentsErr = fmt.Errorf("extents tree: %w", err)
 		}
 	}
 	// If the extents file itself spilled past its inline extents, re-resolve it
 	// through the (now-open) extents tree and reopen.
 	if v.extentsTree != nil && extentsForkNeedsOverflow(v.vh.ExtentsFile) {
-		if ef, err := newSpecialForkResolved(v, kHFSExtentsFileID, v.vh.ExtentsFile); err == nil {
-			if bt, err := openBTree(ef); err == nil {
+		ef, err := newSpecialForkResolved(v, kHFSExtentsFileID, v.vh.ExtentsFile)
+		if err == nil {
+			var bt *btree
+			if bt, err = openBTree(ef); err == nil {
 				v.extentsTree = bt
 			}
 		}
+		if err != nil {
+			v.extentsErr = fmt.Errorf("extents tree: %w", err)
+		}
+	}
+	// A read-only handle serves what the first extents it can read cover. A
+	// writable one must not: a write that reports success would leave a volume
+	// that cannot take the next one (review of PR #113).
+	if v.wr && v.extentsErr != nil {
+		return v.extentsErr
 	}
 	cf, err := newSpecialForkResolved(v, kHFSCatalogFileID, v.vh.CatalogFile)
 	if err != nil {
@@ -332,6 +349,9 @@ func (v *Volume) enableWrites(under io.ReaderAt, size int64, cache bool) error {
 	}
 	if err := checkJournalPlacement(under, size, v.vh); err != nil {
 		return err
+	}
+	if v.extentsErr != nil {
+		return v.extentsErr
 	}
 	v.altOff = volEnd - 1024
 	v.wr = true

@@ -485,6 +485,9 @@ func TestRefusedRenameOnABigCatalogLeavesNothingStaged(t *testing.T) {
 	}{
 		{"Rename", func(v *Volume) error { return v.Rename("/file-with-a-long-enough-name-0003", "/zz-renamed") }},
 		{"SetLabel", func(v *Volume) error { return v.SetLabel("OTHER") }},
+		{"SetFinderInfo", func(v *Volume) error {
+			return v.SetFinderInfo("/file-with-a-long-enough-name-0003", [finderInfoLen]byte{1})
+		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			refused := 0

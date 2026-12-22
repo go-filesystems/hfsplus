@@ -203,12 +203,6 @@ func TestRefusedForkFreeIsNeverSwallowed(t *testing.T) {
 					}
 					continue
 				}
-				if v.extentsTree == nil {
-					// The commit's re-read was the refused read, and openTrees
-					// drops an extents tree it cannot open without an error
-					// (a separate, older defect): nothing more can be judged.
-					continue
-				}
 				if got := int64(v.vh.FreeBlocks) - free; got != c.freed {
 					t.Fatalf("read fault %d swallowed: %d blocks freed, want %d", n, got, c.freed)
 				}

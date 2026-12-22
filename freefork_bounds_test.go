@@ -1,0 +1,257 @@
+package hfsplus
+
+import (
+	"bytes"
+	"errors"
+	"math"
+	"runtime/debug"
+	"testing"
+	"time"
+)
+
+// Review of PR #113, finding 1: freeFork trusted the extents on the disk. A
+// crafted image could make a delete free the volume header, the catalog or the
+// allocation file, or loop over four billion blocks. Every extent is now checked
+// before a single block is freed, and a refusal leaves the volume as it was.
+
+// catalogDataForkOffset is where the data fork's HFSPlusForkData starts in a
+// catalog file record (TN1150: 88; the resource fork follows 80 bytes later).
+const catalogDataForkOffset = catalogRsrcForkOffset - forkDataLen
+
+// ffForge replaces the data fork record of the file at p by what mutate makes of
+// the fork it had, in one commit, and returns the resulting image.
+func ffForge(t *testing.T, base []byte, mutate func(v *Volume, fd *forkData)) (*Volume, *faultRW) {
+	t.Helper()
+	v, f := xaOpen(t, bytes.Clone(base))
+	if err := v.WriteFile("/f", bytes.Repeat([]byte{'d'}, 3*int(v.vh.BlockSize)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	parent, name, err := v.resolveParent("/f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, _, err := v.lookupChild(parent, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fd := rec.file.dataFork
+	mutate(v, &fd)
+	tx, err := v.begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.cw.patchRecord(parent, name, func(d []byte) {
+		encodeForkInto(d[catalogDataForkOffset:catalogDataForkOffset+forkDataLen], fd)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	v.bumpWriteCount()
+	if err := tx.commit(); err != nil {
+		t.Fatal(err)
+	}
+	return v, f
+}
+
+// ffBase is a fresh 8 MiB volume image.
+func ffBase(t testing.TB) []byte {
+	t.Helper()
+	base, err := Mkfs(8<<20, FormatConfig{Label: "FFORGE"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base
+}
+
+// ffDeadline fails the test if f does not return in time: the unbounded loop this
+// guards against would otherwise run for minutes.
+func ffDeadline(t *testing.T, f func() error) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- mutateNoPanic(f) }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(20 * time.Second):
+		t.Fatal("the mutation did not return: freeFork walked an unbounded extent")
+		return nil
+	}
+}
+
+func TestFreeForkRefusesCraftedExtents(t *testing.T) {
+	// A bomb must be refused, not survived: cap the heap for the whole test.
+	old := debug.SetMemoryLimit(512 << 20)
+	defer debug.SetMemoryLimit(old)
+
+	base := ffBase(t)
+	cases := []struct {
+		name   string
+		forged func(v *Volume, fd *forkData)
+	}{
+		{"volume header", func(v *Volume, fd *forkData) {
+			fd.Extents[0] = extentDescriptor{StartBlock: 0, BlockCount: 1}
+			fd.TotalBlocks = 1
+		}},
+		{"alternate header", func(v *Volume, fd *forkData) {
+			fd.Extents[0] = extentDescriptor{StartBlock: v.vh.TotalBlocks - 1, BlockCount: 1}
+			fd.TotalBlocks = 1
+		}},
+		{"catalog", func(v *Volume, fd *forkData) {
+			fd.Extents[0] = extentDescriptor{StartBlock: v.vh.CatalogFile.Extents[0].StartBlock, BlockCount: 1}
+			fd.TotalBlocks = 1
+		}},
+		{"extents file", func(v *Volume, fd *forkData) {
+			fd.Extents[0] = extentDescriptor{StartBlock: v.vh.ExtentsFile.Extents[0].StartBlock, BlockCount: 1}
+			fd.TotalBlocks = 1
+		}},
+		{"allocation file", func(v *Volume, fd *forkData) {
+			fd.Extents[0] = extentDescriptor{StartBlock: v.vh.AllocationFile.Extents[0].StartBlock, BlockCount: 1}
+			fd.TotalBlocks = 1
+		}},
+		{"past the volume", func(v *Volume, fd *forkData) {
+			fd.Extents[0] = extentDescriptor{StartBlock: v.vh.TotalBlocks, BlockCount: 1}
+			fd.TotalBlocks = 1
+		}},
+		{"run crosses the end of the volume", func(v *Volume, fd *forkData) {
+			fd.Extents[0] = extentDescriptor{StartBlock: v.vh.TotalBlocks - 1, BlockCount: 2}
+			fd.TotalBlocks = 2
+		}},
+		{"start plus count wraps 32 bits", func(v *Volume, fd *forkData) {
+			fd.Extents[0] = extentDescriptor{StartBlock: math.MaxUint32 - 1, BlockCount: 4}
+			fd.TotalBlocks = 4
+		}},
+		{"four billion blocks", func(v *Volume, fd *forkData) {
+			fd.Extents[0] = extentDescriptor{StartBlock: 0, BlockCount: math.MaxUint32}
+			fd.TotalBlocks = math.MaxUint32
+		}},
+		{"sum differs from the fork's total", func(v *Volume, fd *forkData) {
+			fd.TotalBlocks += 2
+		}},
+		{"sum differs, total smaller", func(v *Volume, fd *forkData) {
+			fd.TotalBlocks--
+		}},
+	}
+	ops := []struct {
+		name string
+		do   func(v *Volume) error
+	}{
+		{"DeleteFile", func(v *Volume) error { return v.DeleteFile("/f") }},
+		{"overwrite", func(v *Volume) error { return v.WriteFile("/f", []byte("new"), 0o644) }},
+		{"Truncate", func(v *Volume) error { return v.Truncate("/f", 1) }},
+	}
+	for _, c := range cases {
+		for _, op := range ops {
+			t.Run(c.name+"/"+op.name, func(t *testing.T) {
+				v, f := ffForge(t, base, c.forged)
+				before := bytes.Clone(f.img)
+				free := v.vh.FreeBlocks
+				err := ffDeadline(t, func() error { return op.do(v) })
+				if err == nil {
+					t.Fatal("the mutation was accepted on a forged fork")
+				}
+				if !errors.Is(err, ErrCorrupt) {
+					// Truncate and an overwrite may be refused earlier, by the read of
+					// the fork or the allocator; any refusal must leave the image alone.
+					t.Logf("refused with %v", err)
+				}
+				// An overwrite or a truncate writes the new data into free blocks before
+				// it frees the old fork; those bytes are unreferenced, so only a delete
+				// promises a byte-identical image.
+				if op.name == "DeleteFile" && !bytes.Equal(f.img, before) {
+					t.Fatal("a refused mutation changed the image")
+				}
+				if s := xaSettled(v); s != "" {
+					t.Fatal(s)
+				}
+				if v.vh.FreeBlocks != free {
+					t.Fatalf("free blocks %d -> %d after a refusal", free, v.vh.FreeBlocks)
+				}
+			})
+		}
+	}
+}
+
+// DeleteFile and the overwrite must be refused by freeFork itself, with
+// ErrCorrupt, not by something that happens to fail first.
+func TestFreeForkRefusalIsErrCorrupt(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		do   func(v *Volume) error
+	}{
+		{"DeleteFile", func(v *Volume) error { return v.DeleteFile("/f") }},
+		{"overwrite", func(v *Volume) error { return v.WriteFile("/f", []byte("new"), 0o644) }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			v, _ := ffForge(t, ffBase(t), func(v *Volume, fd *forkData) {
+				fd.Extents[0] = extentDescriptor{StartBlock: v.vh.CatalogFile.Extents[0].StartBlock, BlockCount: 1}
+				fd.TotalBlocks = 1
+			})
+			if err := c.do(v); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("got %v, want ErrCorrupt", err)
+			}
+		})
+	}
+}
+
+// The valid case still frees: the file's blocks go back and the volume reads on.
+func TestFreeForkStillFreesAValidFork(t *testing.T) {
+	v, _ := ffForge(t, ffBase(t), func(*Volume, *forkData) {})
+	free := v.vh.FreeBlocks
+	if err := v.DeleteFile("/f"); err != nil {
+		t.Fatal(err)
+	}
+	if got := v.vh.FreeBlocks - free; got != 3 {
+		t.Fatalf("freed %d blocks, want 3", got)
+	}
+}
+
+// FuzzFreeForkExtents forges a data fork from the fuzzer's numbers and deletes,
+// overwrites or truncates the file. The mutation either succeeds on a fork that
+// is sound (so the header block is still allocated) or is refused with the image
+// untouched; it never panics and never runs away.
+func FuzzFreeForkExtents(f *testing.F) {
+	f.Add(uint8(0), uint32(1), uint32(0), uint32(1), uint32(0), uint32(0))
+	f.Add(uint8(1), uint32(3), uint32(40), uint32(3), uint32(0), uint32(0))
+	f.Add(uint8(2), uint32(4), uint32(math.MaxUint32-1), uint32(4), uint32(0), uint32(0))
+	f.Add(uint8(0), uint32(math.MaxUint32), uint32(0), uint32(math.MaxUint32), uint32(0), uint32(0))
+	f.Add(uint8(0), uint32(2), uint32(40), uint32(1), uint32(60), uint32(1))
+	base := ffBase(f)
+	f.Fuzz(func(t *testing.T, op uint8, total, s0, c0, s1, c1 uint32) {
+		v, fl := ffForge(t, base, func(_ *Volume, fd *forkData) {
+			fd.Extents[0] = extentDescriptor{StartBlock: s0, BlockCount: c0}
+			fd.Extents[1] = extentDescriptor{StartBlock: s1, BlockCount: c1}
+			fd.TotalBlocks = total
+		})
+		before := bytes.Clone(fl.img)
+		var err error
+		switch op % 3 {
+		case 0:
+			err = ffDeadline(t, func() error { return v.DeleteFile("/f") })
+		case 1:
+			err = ffDeadline(t, func() error { return v.WriteFile("/f", []byte("n"), 0o644) })
+		default:
+			err = ffDeadline(t, func() error { return v.Truncate("/f", 1) })
+		}
+		if err != nil {
+			// Only a delete promises a byte-identical image: the others write the
+			// new data into free blocks before they free the old fork.
+			if op%3 == 0 && !bytes.Equal(fl.img, before) {
+				t.Fatal("a refused mutation changed the image")
+			}
+			if s := xaSettled(v); s != "" {
+				t.Fatal(s)
+			}
+			return
+		}
+		tx, berr := v.begin()
+		if berr != nil {
+			t.Fatal(berr)
+		}
+		defer v.abort()
+		if !tx.alc.test(0) {
+			t.Fatal("the mutation freed the volume header's block")
+		}
+		if !tx.alc.test(v.vh.CatalogFile.Extents[0].StartBlock) {
+			t.Fatal("the mutation freed the catalog's first block")
+		}
+	})
+}
