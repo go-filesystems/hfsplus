@@ -297,6 +297,7 @@ jobs:
             -require TestDarwinFragmentedForkFsck \
             -require TestDarwinMkfsFsckClean \
             -require TestDarwinMountPointsAreNotShared \
+            -require TestDarwinResourceForkSurvivesOverwriteFsckClean \
             -require TestDarwinWriteIntoAppleImage \
             -require TestDarwinWriteIntoJournaledImage \
             -require TestDarwinWriteRoundTrip \

@@ -74,10 +74,18 @@ func (v *Volume) begin() (*txn, error) {
 		return nil, err
 	}
 	v.extentsWriter = ew
+	// A begin that fails from here on hands the caller no transaction to abort.
+	bound := false
+	defer func() {
+		if !bound {
+			v.extentsWriter = nil
+		}
+	}()
 	cw, err := v.newCatWriter(alc)
 	if err != nil {
 		return nil, err
 	}
+	bound = true
 	return &txn{v: v, cw: cw, alc: alc, ew: ew}, nil
 }
 
@@ -288,11 +296,13 @@ func (v *Volume) WriteFile(p string, data []byte, perm os.FileMode) error {
 // written straight to their blocks, so a later failure in such a fallback would
 // restore the old catalog entry over blocks already holding the new bytes -- a
 // silently corrupted file instead of a refusal (review of PR #85).
-func (v *Volume) putFile(parent uint32, name string, old *catalogFile, data []byte, mode uint16) error {
+func (v *Volume) putFile(parent uint32, name string, old *catalogFile, data []byte, mode uint16) (err error) {
 	t, err := v.begin()
 	if err != nil {
 		return err
 	}
+	// A commit whose re-read is refused returns before it discards the edits.
+	defer v.abortOnErr(&err)
 	// Refuse before any data is written what the free blocks cannot hold with the
 	// B-tree growth of the two catalog records (issue #88). A replacement is
 	// charged no catalog growth, as a bound, not a proof: createFile gives it a new
@@ -424,6 +434,11 @@ func (t *txn) createFile(parent uint32, name string, data []byte, mode uint16, o
 	if old != nil && old.flags&kHFSHasAttributesMask != 0 {
 		patchAttrFlag(fileRec, true)
 	}
+	if old != nil {
+		// The resource fork belongs to the CNID, not to the data fork: a rewrite of
+		// the data leaves it, and its overflow records (forkType 0xFF), alone.
+		encodeForkInto(fileRec[catalogRsrcForkOffset:catalogRsrcForkOffset+forkDataLen], old.rsrcFork)
+	}
 	key := encodeCatalogKey(parent, name)
 	rec := assembleCatalogRecord(key, fileRec)
 	if err := t.cw.insertRecord(rec); err != nil {
@@ -479,21 +494,16 @@ var zeroChunk [64 << 10]byte
 // replaced under the same CNID, so they still belong to its successor.
 func (t *txn) removeFile(parent uint32, name string, cf *catalogFile, keepAttrs bool) error {
 	v := t.v
-	for _, e := range cf.dataFork.Extents {
-		if e.BlockCount == 0 {
-			break
-		}
-		t.alc.freeRun(e.StartBlock, e.BlockCount)
-	}
-	// Reclaim any extents recorded in the overflow tree, then drop the records.
-	overflow, err := t.ew.deleteAllForFork(cf.fileID, forkTypeData)
-	if err != nil {
+	// Reclaim the inline extents and any recorded in the overflow tree.
+	if err := t.freeFork(cf.fileID, cf.dataFork, forkTypeData); err != nil {
 		return err
 	}
-	for _, e := range overflow {
-		t.alc.freeRun(e.StartBlock, e.BlockCount)
-	}
 	if !keepAttrs {
+		// A file that goes away takes its resource fork with it; a replacement
+		// carries the fork over under the same CNID (createFile).
+		if err := t.freeFork(cf.fileID, cf.rsrcFork, forkTypeRsrc); err != nil {
+			return err
+		}
 		if err := t.removeAllAttrs(cf.fileID); err != nil {
 			return err
 		}
@@ -506,6 +516,36 @@ func (t *txn) removeFile(parent uint32, name string, cf *catalogFile, keepAttrs 
 	}
 	v.incFileCount(-1)
 	return t.adjustParentValence(parent, -1, 0)
+}
+
+// catalogRsrcForkOffset is where the resource fork's HFSPlusForkData starts in a
+// catalog file record (TN1150: 88 + the data fork's 80 bytes).
+const catalogRsrcForkOffset = 168
+
+// deleteForkRecords drops a fork's overflow records; a variable so a test can
+// force the failure of this step, which no read fault reaches (the nodes it
+// edits were loaded by begin).
+var deleteForkRecords = func(ew *extentsWriter, cnid uint32, forkType uint8) ([]extentDescriptor, error) {
+	return ew.deleteAllForFork(cnid, forkType)
+}
+
+// freeFork frees a fork's inline extents and the extents-overflow records of
+// forkType, and drops those records.
+func (t *txn) freeFork(cnid uint32, fd forkData, forkType uint8) error {
+	for _, e := range fd.Extents {
+		if e.BlockCount == 0 {
+			break
+		}
+		t.alc.freeRun(e.StartBlock, e.BlockCount)
+	}
+	overflow, err := deleteForkRecords(t.ew, cnid, forkType)
+	if err != nil {
+		return err
+	}
+	for _, e := range overflow {
+		t.alc.freeRun(e.StartBlock, e.BlockCount)
+	}
+	return nil
 }
 
 // MkDir creates a directory at path.
