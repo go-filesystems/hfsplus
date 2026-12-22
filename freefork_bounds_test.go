@@ -255,3 +255,52 @@ func FuzzFreeForkExtents(f *testing.F) {
 		}
 	})
 }
+
+// overlapsReserved errors only on a damaged extents tree, which deleteForkRecords
+// has read already: the seam makes the check fail so the refusal is held.
+func TestFreeForkRefusesWhenTheOverlapCheckFails(t *testing.T) {
+	boom := errors.New("overlap check failed")
+	old := forkOverlapsReserved
+	forkOverlapsReserved = func(*Volume, extentDescriptor) (bool, error) { return false, boom }
+	defer func() { forkOverlapsReserved = old }()
+	v, f := ffForge(t, ffBase(t), func(*Volume, *forkData) {})
+	before := bytes.Clone(f.img)
+	free := v.vh.FreeBlocks
+	if err := ffDeadline(t, func() error { return v.DeleteFile("/f") }); !errors.Is(err, boom) {
+		t.Fatalf("got %v, want the check's error", err)
+	}
+	if s := xaSettled(v); s != "" {
+		t.Fatal(s)
+	}
+	if v.vh.FreeBlocks != free || !bytes.Equal(f.img, before) {
+		t.Fatal("a refused delete changed the volume")
+	}
+}
+
+// A writable open must fail loudly on an extents tree it cannot open; a read-only
+// one still serves the volume.
+func TestWritableOpenRefusesAnUnopenableExtentsTree(t *testing.T) {
+	img := bytes.Clone(ffBase(t))
+	v, err := Open(bytesReaderAt(img), int64(len(img)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.vh.ExtentsFile.LogicalSize == 0 {
+		t.Skip("no extents file to damage")
+	}
+	bs := int(v.vh.BlockSize)
+	start := int(v.vh.ExtentsFile.Extents[0].StartBlock) * bs
+	for i := start; i < start+bs; i++ {
+		img[i] = 0xFF
+	}
+	ro, err := Open(bytesReaderAt(img), int64(len(img)))
+	if err != nil {
+		t.Fatalf("a read-only open must tolerate it: %v", err)
+	}
+	if ro.extentsErr == nil {
+		t.Fatal("the damage was not noticed: the test damages nothing")
+	}
+	if _, err := OpenWritable(bytes.Clone(img), nil); err == nil {
+		t.Fatal("a writable open accepted an unopenable extents tree")
+	}
+}
