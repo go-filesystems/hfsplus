@@ -429,6 +429,54 @@ func TestOpenReopensASpilledExtentsFileOverItsContinuation(t *testing.T) {
 	check("writable", rw, err)
 }
 
+// The same spilled extents file whose overflow tree cannot be read: the
+// re-resolution fails, a read-only open serves what it has and says why, and a
+// writable open refuses.
+func TestOpenRefusesWritableWhenASpilledExtentsFileCannotBeResolved(t *testing.T) {
+	// A fresh volume's extents tree is empty (no root node): give it one record.
+	w, f := xaOpen(t, bytes.Clone(ffBase(t)))
+	tx, err := w.begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.ew.insertExtentRecords(99, forkTypeData, 8, []extentDescriptor{{StartBlock: w.vh.TotalBlocks / 2, BlockCount: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	w.bumpWriteCount()
+	if err := tx.commit(); err != nil {
+		t.Fatal(err)
+	}
+	img := bytes.Clone(f.img)
+	v, err := Open(bytesReaderAt(img), int64(len(img)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var covered uint32
+	for _, e := range v.vh.ExtentsFile.Extents {
+		covered += e.BlockCount
+	}
+	binary.BigEndian.PutUint32(img[volumeHeaderOffset+0x70+forkDataLen+12:], covered+1)
+	root := int(v.extentsTree.header.RootNode)
+	ns := int(v.extentsTree.header.NodeSize)
+	if root == 0 {
+		t.Fatal("precondition: the extents tree has no root node to damage")
+	}
+	off := int(v.vh.ExtentsFile.Extents[0].StartBlock)*int(v.vh.BlockSize) + root*ns
+	for i := off; i < off+ns; i++ {
+		img[i] = 0xFF
+	}
+	ro, err := Open(bytesReaderAt(img), int64(len(img)))
+	if err != nil {
+		t.Fatalf("a read-only open must tolerate it: %v", err)
+	}
+	if ro.extentsErr == nil {
+		t.Fatal("the failed re-resolution was not recorded in extentsErr")
+	}
+	if _, err := OpenWritable(bytes.Clone(img), nil); err == nil {
+		t.Fatal("a writable open accepted an extents file it could not resolve")
+	}
+}
+
 // A writable open must fail loudly on an extents tree it cannot open; a read-only
 // one still serves the volume.
 func TestWritableOpenRefusesAnUnopenableExtentsTree(t *testing.T) {
