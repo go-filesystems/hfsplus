@@ -401,8 +401,10 @@ func checkJWScenario(t *testing.T, s jwScenario) {
 		points = s.points(sstarts, sends, sev, ranges)
 	}
 	stride := crashStride(t)
-	if points == nil && stride > 1 {
-		points = thinnedPoints(sstarts, sends, len(sev), stride)
+	thinned := points == nil && stride > 1
+	if thinned {
+		points = thinnedPoints(sev, sstarts, sends, stride)
+		t.Logf("%s: %s=%d, %d of %d crash points", s.name, crashStrideEnv, stride, len(points), len(sev)+1)
 	}
 	n, bad := 0, []string{}
 	jwCrashImagesOrder(s.img, sev, sstarts, sends, points, s.reverse, func(name string, img []byte, lo, hi int) {
@@ -412,8 +414,12 @@ func checkJWScenario(t *testing.T, s jwScenario) {
 		}
 	})
 	t.Logf("%s: %d commits, barriers per commit %v, %d events, %d crash images checked", s.name, len(s.ops), syncs, len(sev), n)
-	if n < 100 && points == nil { // a thinned sweep (stride > 1) sets points: only a dense one can be vacuous
+	if n < 100 && points == nil {
 		t.Fatalf("only %d crash images: the oracle is vacuous", n)
+	}
+	// The floor of a thinned sweep is the dense floor over the stride.
+	if thinned && n < 100/stride {
+		t.Fatalf("only %d crash images at stride %d: the thinned oracle is vacuous", n, stride)
 	}
 	if len(bad) > 0 {
 		for _, b := range bad[:min(len(bad), 8)] {

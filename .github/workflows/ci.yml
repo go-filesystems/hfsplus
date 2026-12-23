@@ -109,13 +109,15 @@ jobs:
   # fixed 20m test timeout was a coin flip. The dense crash-oracle sweeps are
   # thinned with HFSPLUS_CRASH_STRIDE=8 (crash_stride_test.go; the big-endian
   # oracle and every commit edge stay dense), which removes ~7 min of the
-  # slow-host time; the per-binary -test.timeout is 45m and the job's
-  # timeout-minutes 60 (compile, pull and the second binary on top), against a
-  # worst projected slow-host time of ~24 min.
+  # slow-host time; the per-binary -test.timeout is 45m and the binaries run
+  # one after the other (2 today: hfsplus and internal/darwingate), so the
+  # job's timeout-minutes is 2 x 45 + 10 (compile, pull) = 100: a hung binary
+  # is killed by its own timeout, with a goroutine dump, never by the job's.
+  # Worst projected slow-host time of the big binary: ~24 min.
   emulated:
     name: emulated ${{ matrix.arch }}
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:

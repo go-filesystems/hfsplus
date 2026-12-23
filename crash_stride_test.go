@@ -32,14 +32,22 @@ func crashStride(t testing.TB) int {
 	return n
 }
 
-// thinnedPoints is the crash-point set of a stride-thinned sweep over n events:
-// every stride-th prefix, the first and the last, and for every commit its start,
-// its end and the prefixes next to them (the points where a commit begins to
-// reach the medium and where its last write and header land).
-func thinnedPoints(starts, ends []int, n, stride int) map[int]bool {
+// thinnedPoints is the crash-point set of a stride-thinned sweep over the events
+// ev: every stride-th prefix, the first and the last, for every commit its start,
+// its end and the prefixes next to them, and for every barrier the prefix right
+// before it (i: the barrier group is complete and not yet durable, the only point
+// where its last write is tested alone, omitted or torn) and right after it (i+1:
+// the group just became durable).
+func thinnedPoints(ev []crashEvent, starts, ends []int, stride int) map[int]bool {
+	n := len(ev)
 	pts := map[int]bool{0: true, n: true}
 	for p := 0; p <= n; p += stride {
 		pts[p] = true
+	}
+	for i, e := range ev {
+		if e.sync {
+			pts[i], pts[i+1] = true, true
+		}
 	}
 	for k := range starts {
 		for _, p := range []int{starts[k], starts[k] + 1, ends[k] - 1, ends[k], ends[k] + 1} {
@@ -63,8 +71,9 @@ func TestCrashStrideParsing(t *testing.T) {
 }
 
 func TestThinnedPointsKeepTheCommitEdges(t *testing.T) {
+	ev := make([]crashEvent, 100)
 	starts, ends := []int{10, 40}, []int{30, 70}
-	pts := thinnedPoints(starts, ends, 100, 16)
+	pts := thinnedPoints(ev, starts, ends, 16)
 	for _, p := range []int{0, 100, 16, 32, 48, 64, 80, 96, 10, 11, 29, 30, 31, 40, 41, 69, 70, 71} {
 		if !pts[p] {
 			t.Errorf("crash point %d is missing", p)
@@ -73,7 +82,35 @@ func TestThinnedPointsKeepTheCommitEdges(t *testing.T) {
 	if pts[17] || pts[55] {
 		t.Errorf("points between the stride and the edges were kept: %v", pts)
 	}
-	if got := len(thinnedPoints(starts, ends, 100, 1)); got != 101 {
+	if got := len(thinnedPoints(ev, starts, ends, 1)); got != 101 {
 		t.Errorf("stride 1 keeps %d points of 101", got)
+	}
+}
+
+// On a real scenario (k=1..4, the dense gate of PR 3) every point right before and
+// right after a barrier survives the thinning, at the CI stride and beyond.
+func TestThinnedPointsKeepEveryBarrierOfARealScenario(t *testing.T) {
+	img, _ := journalImage(t, 0x40000, 100, 0x4400)
+	ev, starts, ends, _, _, _ := runJWScenario(t, jwScenario{name: "k=1..4", img: img, ops: mkdirOps(4)})
+	sev, sstarts, sends := splitSectors(ev, starts, ends)
+	barriers := 0
+	for _, stride := range []int{8, 64} {
+		pts := thinnedPoints(sev, sstarts, sends, stride)
+		barriers = 0
+		for i, e := range sev {
+			if !e.sync {
+				continue
+			}
+			barriers++
+			if !pts[i] || !pts[i+1] {
+				t.Errorf("stride %d: barrier at event %d: before kept %v, after kept %v", stride, i, pts[i], pts[i+1])
+			}
+		}
+		if len(pts) >= len(sev)+1 && stride > 1 {
+			t.Errorf("stride %d thinned nothing: %d of %d points", stride, len(pts), len(sev)+1)
+		}
+	}
+	if barriers < 5 {
+		t.Errorf("only %d barriers in the scenario", barriers)
 	}
 }
