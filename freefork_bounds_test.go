@@ -315,6 +315,22 @@ func TestFreeForkBoundHoldsWithoutTheOverlapCheck(t *testing.T) {
 	}
 }
 
+// The bound is exact: a run that ends on the last block of the volume is inside it,
+// so with the overlap check off nothing refuses it. This pins the comparison from
+// the permissive side.
+func TestFreeForkBoundAcceptsARunEndingAtTheLastBlock(t *testing.T) {
+	old := forkOverlapsReserved
+	forkOverlapsReserved = func(*Volume, extentDescriptor) (bool, error) { return false, nil }
+	defer func() { forkOverlapsReserved = old }()
+	v, _ := ffForge(t, ffBase(t), func(v *Volume, fd *forkData) {
+		fd.Extents[0] = extentDescriptor{StartBlock: v.vh.TotalBlocks - 1, BlockCount: 1}
+		fd.TotalBlocks = 1
+	})
+	if err := ffDeadline(t, func() error { return v.DeleteFile("/f") }); err != nil {
+		t.Fatalf("a run ending on the last block is inside the bound: %v", err)
+	}
+}
+
 // A writable open must fail loudly on an extents tree it cannot open; a read-only
 // one still serves the volume.
 func TestWritableOpenRefusesAnUnopenableExtentsTree(t *testing.T) {
