@@ -148,6 +148,11 @@ func TestFreeForkRefusesCraftedExtents(t *testing.T) {
 				if err == nil {
 					t.Fatal("the mutation was accepted on a forged fork")
 				}
+				if op.name == "DeleteFile" && !errors.Is(err, ErrCorrupt) {
+					// Nothing reads the fork before freeFork does: a refusal that is
+					// not ErrCorrupt is a panic or a failure further down.
+					t.Fatalf("DeleteFile was refused with %v, want ErrCorrupt from freeFork", err)
+				}
 				if !errors.Is(err, ErrCorrupt) {
 					// Truncate and an overwrite may be refused earlier, by the read of
 					// the fork or the allocator; any refusal must leave the image alone.
@@ -274,6 +279,39 @@ func TestFreeForkRefusesWhenTheOverlapCheckFails(t *testing.T) {
 	}
 	if v.vh.FreeBlocks != free || !bytes.Equal(f.img, before) {
 		t.Fatal("a refused delete changed the volume")
+	}
+}
+
+// The bound is the first line of defence and must hold on its own: with the overlap
+// check reporting "no overlap", a run outside the volume is still refused and the
+// image is untouched.
+func TestFreeForkBoundHoldsWithoutTheOverlapCheck(t *testing.T) {
+	old := forkOverlapsReserved
+	forkOverlapsReserved = func(*Volume, extentDescriptor) (bool, error) { return false, nil }
+	defer func() { forkOverlapsReserved = old }()
+	for _, c := range []struct {
+		name  string
+		start func(v *Volume) uint32
+		count uint32
+	}{
+		{"past the volume", func(v *Volume) uint32 { return v.vh.TotalBlocks + 10 }, 1},
+		{"crosses the end", func(v *Volume) uint32 { return v.vh.TotalBlocks - 1 }, 2},
+		{"wraps 32 bits", func(*Volume) uint32 { return math.MaxUint32 - 1 }, 4},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			v, f := ffForge(t, ffBase(t), func(v *Volume, fd *forkData) {
+				fd.Extents[0] = extentDescriptor{StartBlock: c.start(v), BlockCount: c.count}
+				fd.TotalBlocks = c.count
+			})
+			before := bytes.Clone(f.img)
+			err := ffDeadline(t, func() error { return v.DeleteFile("/f") })
+			if !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("got %v, want ErrCorrupt from the bound", err)
+			}
+			if !bytes.Equal(f.img, before) {
+				t.Fatal("a refused delete changed the image")
+			}
+		})
 	}
 }
 
