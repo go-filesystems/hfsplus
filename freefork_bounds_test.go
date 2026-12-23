@@ -265,9 +265,9 @@ func FuzzFreeForkExtents(f *testing.F) {
 // has read already: the seam makes the check fail so the refusal is held.
 func TestFreeForkRefusesWhenTheOverlapCheckFails(t *testing.T) {
 	boom := errors.New("overlap check failed")
-	old := forkOverlapsReserved
-	forkOverlapsReserved = func(*Volume, extentDescriptor) (bool, error) { return false, boom }
-	defer func() { forkOverlapsReserved = old }()
+	old := forkSystemRuns
+	forkSystemRuns = func(*Volume) ([]extentDescriptor, error) { return nil, boom }
+	defer func() { forkSystemRuns = old }()
 	v, f := ffForge(t, ffBase(t), func(*Volume, *forkData) {})
 	before := bytes.Clone(f.img)
 	free := v.vh.FreeBlocks
@@ -287,7 +287,7 @@ func TestFreeForkRefusesWhenTheOverlapCheckFails(t *testing.T) {
 // image is untouched.
 func TestFreeForkBoundHoldsWithoutTheOverlapCheck(t *testing.T) {
 	old := forkOverlapsReserved
-	forkOverlapsReserved = func(*Volume, extentDescriptor) (bool, error) { return false, nil }
+	forkOverlapsReserved = func(*Volume, []extentDescriptor, extentDescriptor) bool { return false }
 	defer func() { forkOverlapsReserved = old }()
 	for _, c := range []struct {
 		name  string
@@ -320,7 +320,7 @@ func TestFreeForkBoundHoldsWithoutTheOverlapCheck(t *testing.T) {
 // the permissive side.
 func TestFreeForkBoundAcceptsARunEndingAtTheLastBlock(t *testing.T) {
 	old := forkOverlapsReserved
-	forkOverlapsReserved = func(*Volume, extentDescriptor) (bool, error) { return false, nil }
+	forkOverlapsReserved = func(*Volume, []extentDescriptor, extentDescriptor) bool { return false }
 	defer func() { forkOverlapsReserved = old }()
 	v, _ := ffForge(t, ffBase(t), func(v *Volume, fd *forkData) {
 		fd.Extents[0] = extentDescriptor{StartBlock: v.vh.TotalBlocks - 1, BlockCount: 1}
@@ -340,7 +340,7 @@ func TestWritableOpenRefusesAnUnopenableExtentsTree(t *testing.T) {
 		t.Fatal(err)
 	}
 	if v.vh.ExtentsFile.LogicalSize == 0 {
-		t.Skip("no extents file to damage")
+		t.Fatal("precondition: Mkfs must create an extents file (ExtentsFile.LogicalSize != 0), or this test damages nothing")
 	}
 	bs := int(v.vh.BlockSize)
 	start := int(v.vh.ExtentsFile.Extents[0].StartBlock) * bs

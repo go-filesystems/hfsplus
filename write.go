@@ -524,7 +524,11 @@ const catalogRsrcForkOffset = 168
 // forkOverlapsReserved is Volume.overlapsReserved; a variable so a test can make
 // the check itself fail (it errors only on a damaged extents tree, which
 // deleteForkRecords has already read by then).
-var forkOverlapsReserved = (*Volume).overlapsReserved
+var forkOverlapsReserved = (*Volume).overlapsReservedIn
+
+// forkSystemRuns is Volume.systemOverflowRuns, read once per freeFork call; a
+// variable so a test can make the read itself fail.
+var forkSystemRuns = (*Volume).systemOverflowRuns
 
 // deleteForkRecords drops a fork's overflow records; a variable so a test can
 // force the failure of this step, which no read fault reaches (the nodes it
@@ -556,17 +560,21 @@ func (t *txn) freeFork(cnid uint32, fd forkData, forkType uint8) error {
 	}
 	runs = append(runs, overflow...)
 	var sum uint64
+	var sys []extentDescriptor
+	haveSys := false
 	for _, e := range runs {
 		// The allocator covers exactly TotalBlocks blocks (alloc.go: bits is
 		// vh.TotalBlocks), so one bound serves both.
 		if uint64(e.StartBlock)+uint64(e.BlockCount) > uint64(t.v.vh.TotalBlocks) {
 			return fmt.Errorf("%w: fork extent [%d,+%d) of file %d lies outside the volume", ErrCorrupt, e.StartBlock, e.BlockCount, cnid)
 		}
-		hit, err := forkOverlapsReserved(t.v, e)
-		if err != nil {
-			return err
+		if !haveSys {
+			if sys, err = forkSystemRuns(t.v); err != nil {
+				return err
+			}
+			haveSys = true
 		}
-		if hit {
+		if forkOverlapsReserved(t.v, sys, e) {
 			return fmt.Errorf("%w: fork extent [%d,+%d) of file %d overlaps a system file", ErrCorrupt, e.StartBlock, e.BlockCount, cnid)
 		}
 		sum += uint64(e.BlockCount)
