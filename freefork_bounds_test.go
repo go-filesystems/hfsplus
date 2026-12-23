@@ -2,6 +2,7 @@ package hfsplus
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"math"
 	"runtime/debug"
@@ -382,6 +383,50 @@ func TestFreeForkBoundAcceptsARunEndingAtTheLastBlock(t *testing.T) {
 	if err := ffDeadline(t, func() error { return v.DeleteFile("/f") }); err != nil {
 		t.Fatalf("a run ending on the last block is inside the bound: %v", err)
 	}
+}
+
+// An extents file that has spilled past its inline extents (TN1150: the extents
+// file's own continuation extents are recorded in the extents-overflow file under
+// its CNID 3) is re-resolved through the tree it opened first, and reopened over
+// the full extent list. A writable open still succeeds; the reopened tree must
+// cover the continuation, or a later overlap check would read a truncated tree.
+func TestOpenReopensASpilledExtentsFileOverItsContinuation(t *testing.T) {
+	v, f := xaOpen(t, bytes.Clone(ffBase(t)))
+	var covered uint32
+	for _, e := range v.vh.ExtentsFile.Extents {
+		covered += e.BlockCount
+	}
+	run := extentDescriptor{StartBlock: v.vh.TotalBlocks / 2, BlockCount: 1}
+	tx, err := v.begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.ew.insertExtentRecords(kHFSExtentsFileID, forkTypeData, covered, []extentDescriptor{run}); err != nil {
+		t.Fatal(err)
+	}
+	v.bumpWriteCount()
+	if err := tx.commit(); err != nil {
+		t.Fatal(err)
+	}
+	img := bytes.Clone(f.img)
+	// The extents file's totalBlocks (forkData offset 12) in the primary header.
+	binary.BigEndian.PutUint32(img[volumeHeaderOffset+0x70+forkDataLen+12:], covered+1)
+	check := func(name string, v *Volume, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if v.extentsErr != nil {
+			t.Fatalf("%s: extentsErr = %v", name, v.extentsErr)
+		}
+		if got := v.extentsTree.f.extents; len(got) == 0 || got[len(got)-1] != run {
+			t.Fatalf("%s: the reopened extents tree covers %v, want it to end with the continuation %v", name, got, run)
+		}
+	}
+	ro, err := Open(bytesReaderAt(img), int64(len(img)))
+	check("read-only", ro, err)
+	rw, err := OpenWritable(bytes.Clone(img), nil)
+	check("writable", rw, err)
 }
 
 // A writable open must fail loudly on an extents tree it cannot open; a read-only
