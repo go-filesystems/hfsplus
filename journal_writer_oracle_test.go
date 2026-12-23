@@ -418,7 +418,7 @@ func checkJWScenario(t *testing.T, s jwScenario) {
 		t.Fatalf("only %d crash images: the oracle is vacuous", n)
 	}
 	// The floor of a thinned sweep is the dense floor over the stride.
-	if thinned && n < 100/stride {
+	if thinned && n < thinnedFloor(stride) {
 		t.Fatalf("only %d crash images at stride %d: the thinned oracle is vacuous", n, stride)
 	}
 	if len(bad) > 0 {

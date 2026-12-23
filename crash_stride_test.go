@@ -59,6 +59,21 @@ func thinnedPoints(ev []crashEvent, starts, ends []int, stride int) map[int]bool
 	return pts
 }
 
+// thinnedFloor is the minimum number of crash images a thinned sweep must
+// produce: the dense floor (100) scaled by the stride, never below 1 so that a
+// stride above 100 cannot disable the anti-vacuity check.
+func thinnedFloor(stride int) int {
+	return max(1, 100/stride)
+}
+
+func TestThinnedFloorNeverReachesZero(t *testing.T) {
+	for stride, want := range map[int]int{1: 100, 8: 12, 100: 1, 101: 1, 1000: 1} {
+		if got := thinnedFloor(stride); got != want {
+			t.Errorf("thinnedFloor(%d) = %d, want %d", stride, got, want)
+		}
+	}
+}
+
 func TestCrashStrideParsing(t *testing.T) {
 	t.Setenv(crashStrideEnv, "")
 	if got := crashStride(t); got != 1 {
