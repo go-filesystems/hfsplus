@@ -103,9 +103,21 @@ jobs:
   # header, B-tree nodes, catalog keys, fork extents) must still come out
   # correct and read the known files back byte-for-byte. The darwin-only
   # Format path is build-tagged out on linux, so nothing here needs hdiutil.
+  #
+  # Budget (measured on runs 51136672070 and 51186263655): the same ppc64le suite took 7m42s on one
+  # runner host and over 20m on another (~4x, same image and digests), so a
+  # fixed 20m test timeout was a coin flip. The dense crash-oracle sweeps are
+  # thinned with HFSPLUS_CRASH_STRIDE=8 (crash_stride_test.go; the big-endian
+  # oracle and every commit edge stay dense), which removes ~7 min of the
+  # slow-host time; the per-binary -test.timeout is 45m and the binaries run
+  # one after the other (2 today: hfsplus and internal/darwingate), so the
+  # job's timeout-minutes is 2 x 45 + 10 (compile, pull) = 100: a hung binary
+  # is killed by its own timeout, with a goroutine dump, never by the job's.
+  # Worst projected slow-host time of the big binary: ~24 min.
   emulated:
     name: emulated ${{ matrix.arch }}
     runs-on: ubuntu-latest
+    timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
@@ -211,11 +223,12 @@ jobs:
               --platform linux/${{ matrix.arch }} \
               --user 1000:1000 \
               -e QEMU_CPU="${QEMU_CPU}" \
+              -e HFSPLUS_CRASH_STRIDE=8 \
               -v "$PWD/go-filesystems/hfsplus:/work" \
               -v /tmp/tests:/t \
               -w /work \
               ${{ matrix.image }} \
-              "/t/$(basename "$bin")" -test.v -test.short -test.timeout=20m; then
+              "/t/$(basename "$bin")" -test.v -test.short -test.timeout=45m; then
               rc=1
             fi
             echo "::endgroup::"
