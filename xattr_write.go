@@ -229,21 +229,44 @@ func (v *Volume) overlapsReserved(e extentDescriptor) (bool, error) {
 	if v.overlapsSpecial(e) {
 		return true, nil
 	}
-	if v.extentsTree == nil {
-		return false, nil
+	sys, err := v.systemOverflowRuns()
+	if err != nil {
+		return false, err
 	}
+	return overlapsAny(e, sys), nil
+}
+
+// systemOverflowRuns lists the system files' continuation extents from the
+// extents-overflow tree: six lookups, so a caller checking many extents reads
+// them once and uses overlapsReservedIn.
+func (v *Volume) systemOverflowRuns() ([]extentDescriptor, error) {
+	if v.extentsTree == nil {
+		return nil, nil
+	}
+	var all []extentDescriptor
 	for _, id := range systemFileIDs {
 		more, err := v.extentsTree.overflowExtents(id, forkTypeData, 0)
 		if err != nil {
-			return false, err
+			return nil, err
 		}
-		for _, s := range more {
-			if overlap(e, s) {
-				return true, nil
-			}
+		all = append(all, more...)
+	}
+	return all, nil
+}
+
+// overlapsReservedIn is overlapsReserved with the system files' continuation
+// extents already read (systemOverflowRuns).
+func (v *Volume) overlapsReservedIn(sys []extentDescriptor, e extentDescriptor) bool {
+	return v.overlapsSpecial(e) || overlapsAny(e, sys)
+}
+
+func overlapsAny(e extentDescriptor, runs []extentDescriptor) bool {
+	for _, s := range runs {
+		if overlap(e, s) {
+			return true
 		}
 	}
-	return false, nil
+	return false
 }
 
 // overlap reports whether two block ranges share a block.
