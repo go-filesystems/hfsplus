@@ -315,6 +315,59 @@ func TestFreeForkBoundHoldsWithoutTheOverlapCheck(t *testing.T) {
 	}
 }
 
+// A system file's continuation extents live in the extents-overflow tree (TN1150,
+// "Extents Overflow File"), not in the volume header. A fork extent over one of
+// them must be refused with ErrCorrupt and free nothing; this is the half of the
+// reserved check that overlapsSpecial does not see.
+func TestFreeForkRefusesAnExtentOverASystemFileOverflowExtent(t *testing.T) {
+	base := ffBase(t)
+	forge := func(t *testing.T) (*Volume, *faultRW, extentDescriptor) {
+		var run extentDescriptor
+		v, f := ffForge(t, base, func(v *Volume, fd *forkData) {
+			run = extentDescriptor{StartBlock: v.vh.TotalBlocks / 2, BlockCount: 1}
+			fd.Extents[0] = run
+			for i := 1; i < len(fd.Extents); i++ {
+				fd.Extents[i] = extentDescriptor{}
+			}
+			fd.TotalBlocks = 1
+		})
+		if v.overlapsSpecial(run) {
+			t.Fatalf("precondition: %v must not be seen by overlapsSpecial", run)
+		}
+		return v, f, run
+	}
+	// Control: with no overflow record over it, the same fork is freed.
+	ctl, _, _ := forge(t)
+	if err := ffDeadline(t, func() error { return ctl.DeleteFile("/f") }); err != nil {
+		t.Fatalf("control: a fork on free blocks must be deletable: %v", err)
+	}
+	for _, id := range systemFileIDs {
+		t.Run(string(rune('0'+id)), func(t *testing.T) {
+			v, f, run := forge(t)
+			tx, err := v.begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			over := extentDescriptor{StartBlock: run.StartBlock - 1, BlockCount: 3}
+			if err := tx.ew.insertExtentRecords(id, forkTypeData, 8, []extentDescriptor{over}); err != nil {
+				t.Fatal(err)
+			}
+			if err := tx.commit(); err != nil {
+				t.Fatal(err)
+			}
+			before := bytes.Clone(f.img)
+			free := v.vh.FreeBlocks
+			err = ffDeadline(t, func() error { return v.DeleteFile("/f") })
+			if !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("DeleteFile = %v, want ErrCorrupt", err)
+			}
+			if v.vh.FreeBlocks != free || !bytes.Equal(f.img, before) {
+				t.Fatal("a refused delete freed blocks or changed the image")
+			}
+		})
+	}
+}
+
 // The bound is exact: a run that ends on the last block of the volume is inside it,
 // so with the overlap check off nothing refuses it. This pins the comparison from
 // the permissive side.

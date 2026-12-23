@@ -514,6 +514,14 @@ each road with `runtime.MemStats`):
 | the B-tree leaf-chain walk (cycles) | at most image size / node size steps (was: the extents' claim, up to 2^24) |
 | a B-tree node | `nodeSize` is a power of two in [512, 32768] |
 
+Writes are bounded the same way. Freeing a fork (`DeleteFile`, overwrite,
+`RemoveXattr`) refuses, with `ErrCorrupt` and nothing freed, any extent that
+leaves the volume or overlaps a system file, including the continuation extents
+the extents-overflow file holds for the system files (TN1150, "Extents Overflow
+File"). Behaviour change in v0.28.0: a writable open now refuses a volume whose
+non-empty extents file cannot be opened, because without it those overlaps could
+not be checked; such a volume still opens read-only.
+
 Fuzz targets: `FuzzOpenHeader`, `FuzzOpenPatched`, `FuzzBombs` (asserts a
 per-input allocation budget), `FuzzJournalHeader` and `FuzzCheckJournal` (the
 journal header and journal info block that decide whether a journaled volume is
